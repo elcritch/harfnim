@@ -56,7 +56,8 @@ proc swap*(s: var ValueStack) =
   s.push(b)
 
 proc copyIndex*(s: var ValueStack) =
-  ## CINDEX: copy the indexed element to the top.
+  ## CINDEX: copy the indexed element to the top (consuming the count
+  ## slot, mirroring skrifa `copy_index`).
   if s.len == 0:
     raise ttFail(teValueStackUnderflow)
   let top = s.len - 1
@@ -66,22 +67,53 @@ proc copyIndex*(s: var ValueStack) =
   s.buf[top] = s.buf[top - int(ix)]
 
 proc moveIndex*(s: var ValueStack) =
-  ## MINDEX: move the indexed element to the top.
+  ## MINDEX: move the indexed element to the top (consuming the count).
   if s.len == 0:
     raise ttFail(teValueStackUnderflow)
   let top = s.len - 1
   let ix = s.buf[top]
   if ix < 0 or top - int(ix) < 0:
     raise ttFail(teValueStackUnderflow)
-  let el = top - int(ix)
-  # Guard the `new_top - 1` write for single-element stacks.
   if top == 0:
+    # Single-element stack: new_top - 1 underflows (matches skrifa).
     raise ttFail(teValueStackUnderflow)
+  let el = top - int(ix)
   let v = s.buf[el]
   for i in el + 1 ..< s.len:
     s.buf[i - 1] = s.buf[i]
   s.buf[top - 1] = v
   dec s.len
+
+proc popUsize*(s: var ValueStack): int =
+  ## Pops an index operand (negative values stay negative; callers
+  ## bounds-check, mirroring skrifa `pop_usize` + `in_bounds`).
+  int(s.pop())
+
+proc popCountChecked*(s: var ValueStack): int =
+  ## Pops a loop/delta count: negative is an error in pedantic mode,
+  ## clamped to zero otherwise (fuzzer-hardened, see skrifa).
+  let v = s.pop()
+  if v < 0 and s.pedantic:
+    raise ttFail(teInvalidStackValue)
+  max(v, 0)
+
+proc applyUnary*(s: var ValueStack, op: proc(a: int32): int32) =
+  ## Pops one value, pushes `op(value)` (underflow yields zero outside
+  ## pedantic mode, mirroring skrifa `apply_unary`).
+  let a = s.pop()
+  s.push(op(a))
+
+proc applyBinary*(s: var ValueStack, op: proc(a, b: int32): int32) =
+  ## Pops `b` then `a`, pushes `op(a, b)` (mirrors `apply_binary`).
+  let b = s.pop()
+  let a = s.pop()
+  s.push(op(a, b))
+
+proc pushOps*(s: var ValueStack, ops: openArray[int32]) =
+  ## Pushes decoded PUSHB/PUSHW/NPUSHB/NPUSHW operands (overflow faults
+  ## partway, matching skrifa `push_inline_operands` slice semantics).
+  for v in ops:
+    s.push(v)
 
 proc roll*(s: var ValueStack) =
   let a = s.pop()

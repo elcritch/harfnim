@@ -19,6 +19,8 @@ type
 proc newStorage*(cap: int): TtStorage =
   TtStorage(vals: newSeq[int32](cap))
 
+proc len*(s: TtStorage): int = s.vals.len
+
 proc get*(s: TtStorage, ix: int): int32 =
   if ix < 0 or ix >= s.vals.len:
     raise ttFail(teInvalidStorageIndex)
@@ -31,6 +33,8 @@ proc set*(s: var TtStorage, ix: int, v: int32) =
 
 proc newCvt*(cap: int): TtCvt =
   TtCvt(vals: newSeq[int32](cap))
+
+proc len*(c: TtCvt): int = c.vals.len
 
 proc get*(c: TtCvt, ix: int): int32 =
   if ix < 0 or ix >= c.vals.len:
