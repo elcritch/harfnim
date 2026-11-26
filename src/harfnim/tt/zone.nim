@@ -9,6 +9,7 @@
 ## Units: ux/uy are font units; x/y/ox/oy are 26.6 device pixels.
 
 import ./errors
+import ./fixed
 import ./graphics
 import ../autohint/types
 import ../draw
@@ -105,8 +106,10 @@ proc buildZone*(glyph: GlyphOutline, xScale, yScale: int32,
   for i in 0 ..< phantomCount:
     let x = fixedMul(phUX[i], xScale)
     let y = fixedMul(phUY[i], yScale)
-    result.pts.add(TtPoint(ux: phUX[i], uy: phUY[i], x: x, y: y,
-      ox: x, oy: y, onCurve: false))
+    # Current points round to whole pixels (mirrors skrifa's scaler,
+    # which rounds phantoms before hinting); originals keep fractions.
+    result.pts.add(TtPoint(ux: phUX[i], uy: phUY[i], x: ttRound(x),
+      y: ttRound(y), ox: x, oy: y, onCurve: false))
 
 proc flipOnCurve*(z: var TtZone, ix: int) =
   ## Toggles the on-curve flag (FLIPPT[] core).

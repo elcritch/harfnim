@@ -110,10 +110,14 @@ proc applyBinary*(s: var ValueStack, op: proc(a, b: int32): int32) =
   s.push(op(a, b))
 
 proc pushOps*(s: var ValueStack, ops: openArray[int32]) =
-  ## Pushes decoded PUSHB/PUSHW/NPUSHB/NPUSHW operands (overflow faults
-  ## partway, matching skrifa `push_inline_operands` slice semantics).
+  ## Pushes decoded PUSHB/PUSHW/NPUSHB/NPUSHW operands atomically:
+  ## overflow faults before pushing anything (mirrors skrifa
+  ## `push_inline_operands` slice semantics).
+  if s.len + ops.len > s.buf.len:
+    raise ttFail(teValueStackOverflow)
   for v in ops:
-    s.push(v)
+    s.buf[s.len] = v
+    inc s.len
 
 proc roll*(s: var ValueStack) =
   let a = s.pop()

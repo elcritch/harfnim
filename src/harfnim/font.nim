@@ -62,8 +62,18 @@ type
     ## Shared layout table cache.
     varCoords*: seq[float32]
     ## Normalized variation coordinates.
+    ttTag*: int
+    ## Stable per-shaper identity for interpreter/autohint caches.
+    ## (Raw pointer keys are unsafe: freed shapers' addresses get
+    ## reused, aliasing unrelated fonts in the caches.)
     # TODO: FontFuncs overrides (custom nominal/metrics callbacks)
     # TODO: cmap cache
+
+var shaperTagCounter = 1
+
+proc nextShaperTag(): int =
+  result = shaperTagCounter
+  inc shaperTagCounter
 
 proc newShaperFont*(font: SfntFont): ShaperFont =
   ## Creates a shaper handle over a parsed font.
@@ -74,6 +84,7 @@ proc newShaperFont*(font: SfntFont): ShaperFont =
     outlineCache: newOutlineCache(),
     layout: LayoutTables(),
     varCoords: newSeq[float32](font.fvarAxes.len),
+    ttTag: nextShaperTag(),
   )
 
 proc cachedGsub*(f: ShaperFont): Option[GsubData] =

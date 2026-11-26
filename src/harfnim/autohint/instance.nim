@@ -34,7 +34,7 @@ proc sameCoords(a, b: seq[float32]): bool =
 
 proc getUnscaled*(f: ShaperFont): tuple[ok: bool,
     m: UnscaledStyleMetrics] =
-  let key = cast[int](f)
+  let key = f.ttTag
   let upem = int32(f.unitsPerEm)
   if metricCache.hasKey(key):
     let c = metricCache[key]

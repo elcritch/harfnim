@@ -69,45 +69,6 @@ proc defaultRetained*(scale, ppem: int32, t: Target): TtRetained =
     scanType: 0, singleWidthCutin: 0, singleWidth: 0, target: t,
     scale: scale, ppem: ppem, isRotated: false, isStretched: false)
 
-proc defaultGraphics*(scale, ppem: int32, t: Target): TtGraphics =
-  result.retained = defaultRetained(scale, ppem, t)
-  result.proj = (0x4000i32, 0i32)
-  result.projAxis = axBoth
-  result.dualProj = (0x4000i32, 0i32)
-  result.dualProjAxis = axBoth
-  result.freedom = (0x4000i32, 0i32)
-  result.freedomAxis = axBoth
-  result.fdotp = 0x4000
-  result.roundState = defaultRoundState()
-  result.loopCounter = 1
-  result.backwardCompat = true
-
-proc unscaledToPixels*(g: TtGraphics): int32 =
-  ## Identity for composites (already scaled), else the instance scale.
-  if g.isComposite: 1 shl 16 else: g.retained.scale
-
-proc reset*(g: var TtGraphics) =
-  ## Clears per-glyph state, keeping retained settings, zone pointers
-  ## and the composite flag (zones themselves are reloaded by A3).
-  let retained = g.retained
-  let zp0 = g.zp0
-  let zp1 = g.zp1
-  let zp2 = g.zp2
-  let isComposite = g.isComposite
-  let sc = retained.scale
-  let ppem = retained.ppem
-  let t = retained.target
-  g = defaultGraphics(sc, ppem, t)
-  g.zp0 = zp0
-  g.zp1 = zp1
-  g.zp2 = zp2
-  g.isComposite = isComposite
-
-proc resetRetained*(g: var TtGraphics) =
-  ## Restores retained defaults, keeping scale/ppem/target.
-  g.retained = defaultRetained(g.retained.scale, g.retained.ppem,
-    g.retained.target)
-
 proc updateProjectionState*(g: var TtGraphics) =
   ## Refreshes cached axis kinds and fdotp after vector changes.
   const one = 0x4000i32
@@ -135,6 +96,59 @@ proc updateProjectionState*(g: var TtGraphics) =
     elif g.freedom.y == one: g.freedomAxis = axY
   if abs(g.fdotp) < 0x400:
     g.fdotp = one
+
+proc defaultGraphics*(scale, ppem: int32, t: Target): TtGraphics =
+  result.retained = defaultRetained(scale, ppem, t)
+  result.proj = (0x4000i32, 0i32)
+  result.projAxis = axBoth
+  result.dualProj = (0x4000i32, 0i32)
+  result.dualProjAxis = axBoth
+  result.freedom = (0x4000i32, 0i32)
+  result.freedomAxis = axBoth
+  result.fdotp = 0x4000
+  result.roundState = defaultRoundState()
+  result.loopCounter = 1
+  result.backwardCompat = true
+  result.updateProjectionState()
+
+proc unscaledToPixels*(g: TtGraphics): int32 =
+  ## Font units to 26.6 (16.16 instance scale). Unlike FreeType/skrifa
+  ## — whose loaders pre-scale composite points, hence the identity
+  ## branch there — harfnim outlines stay uniformly font-unit
+  ## (composites come pre-expanded, not pre-scaled), so the scale
+  ## always applies. The DELTAP/SHPIX `isComposite` move gating in the
+  ## engine is unaffected (it never depended on this scale).
+  g.retained.scale
+
+proc reset*(g: var TtGraphics) =
+  ## Clears per-glyph state, keeping retained settings, zone pointers
+  ## and the composite flag (zones themselves are reloaded by A3).
+  let retained = g.retained
+  let zp0 = g.zp0
+  let zp1 = g.zp1
+  let zp2 = g.zp2
+  let isComposite = g.isComposite
+  let sc = retained.scale
+  let ppem = retained.ppem
+  let t = retained.target
+  g = defaultGraphics(sc, ppem, t)
+  g.retained = retained
+  g.zp0 = zp0
+  g.zp1 = zp1
+  g.zp2 = zp2
+  g.isComposite = isComposite
+  # Refresh cached axes/fdotp from the default vectors (mirrors
+  # skrifa `GraphicsState::reset`, which calls
+  # `update_projection_state`). Without this the axes stay Both and
+  # point movement wrongly takes the both-axis path (with its
+  # horizontal-projection exception) instead of suppressing moves in
+  # backward-compatibility mode.
+  g.updateProjectionState()
+
+proc resetRetained*(g: var TtGraphics) =
+  ## Restores retained defaults, keeping scale/ppem/target.
+  g.retained = defaultRetained(g.retained.scale, g.retained.ppem,
+    g.retained.target)
 
 proc project*(g: TtGraphics, v1, v2: tuple[x, y: int32]): int32 =
   ## Projection of (v1 - v2) along the projection vector (26.6 in/out).

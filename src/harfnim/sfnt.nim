@@ -129,6 +129,7 @@ const
   TagGlyf = 0x676C7966u32
   TagVhea = 0x76686561u32
   TagVmtx = 0x766D7478u32
+  TagOs2 = 0x4F532F32u32
   TagCff = 0x43464620u32
   TagCff2 = 0x43464632u32
   TagName = 0x6E616D65u32
@@ -909,6 +910,16 @@ proc vheaLineGap*(f: SfntFont): int32 =
   ## Vertical line gap in font units, 0 without vhea.
   f.vheaMetric(8)
 
+proc os2TypoMetrics*(f: SfntFont): tuple[asc, desc: int32] =
+  ## OS/2 sTypoAscender/sTypoDescender in font units, (0, 0) without
+  ## an OS/2 table (mirrors skrifa `os2_vmetrics`, used for TrueType
+  ## vertical phantom points).
+  let os2 = f.tableData(TagOs2)
+  if not os2.ok or os2.len < 72:
+    return (0i32, 0i32)
+  (int32(readI16(f.bytes, os2.offset + 68)),
+    int32(readI16(f.bytes, os2.offset + 70)))
+
 proc mvarDelta*(f: SfntFont, tag: uint32,
     coords: seq[float32]): int32 =
   ## MVAR metric adjustment for the tag at normalized coordinates; 0
@@ -1037,6 +1048,30 @@ proc glyphDataRange*(f: SfntFont, gid: uint32): tuple[ok: bool, off,
   if e < s:
     return (false, 0, 0)
   (true, s, e - s)
+
+proc rawGlyphContours*(f: SfntFont, gid: uint32,
+    coords: seq[float32] = @[]): Option[seq[TTContour]] =
+  ## File point numbering for `gid` (no implicit-midpoint
+  ## materialization, no closing-point duplication): bytecode point
+  ## indices address exactly these points in order, so the TrueType
+  ## interpreter must build zones from here, not from the DrawOp
+  ## round-tripped `glyphOutline` (which resolves implied midpoints
+  ## and would shift every index past the first curve).
+  let (ok, starts, ends) = f.cachedGlyphOffsets()
+  if not ok or int(gid) >= starts.len:
+    return none(seq[TTContour])
+  let s = starts[int(gid)]
+  let e = ends[int(gid)]
+  if e - s < 10:
+    return none(seq[TTContour])
+  proc at(id: uint32): tuple[ok: bool, off: int,
+      len: int] {.closure.} =
+    if int(id) >= starts.len:
+      (false, 0, 0)
+    else:
+      (true, starts[int(id)], ends[int(id)] - starts[int(id)])
+  decodeGlyphOutlines(f.bytes, s, e - s, at, 0, gid,
+    f.gvarContextFor(coords))
 
 proc drawGlyf(f: SfntFont, gid: uint32,
     cb: proc(op: DrawOp) {.closure.},

@@ -28,6 +28,7 @@ import harfnim/tt/store
 import harfnim/tt/program
 import harfnim/tt/hintinstance
 import harfnim/tt/engine
+import harfnim/tt/session
 import harfnim/glyf
 import harfnim/gvar
 import harfnim/cff
@@ -69,6 +70,7 @@ export store
 export program
 export hintinstance
 export engine
+export session
 export glyf
 export gvar
 export cff

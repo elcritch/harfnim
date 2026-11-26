@@ -13,7 +13,7 @@ import ./draw
 import ./gvar
 
 const
-  GlyfMaxDepth = 16
+  GlyfMaxDepth* = 16
   GlyfMaxTotalPoints = 1 shl 20
 
 type
@@ -275,8 +275,9 @@ proc decodeGlyphOutlines*(bytes: openArray[uint8], off, len: int,
       a1 = int32(r.rdI16())
       a2 = int32(r.rdI16())
     else:
-      a1 = int32(int8(r.rd8()))
-      a2 = int32(int8(r.rd8()))
+      # Single-byte args wrap (values >= 0x80 are negative).
+      a1 = int32(cast[int8](r.rd8()))
+      a2 = int32(cast[int8](r.rd8()))
     if r.failed:
       return none(seq[TTContour])
     var a, b, c, d: float64 = 0.0
