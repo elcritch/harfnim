@@ -302,3 +302,33 @@ test "substitute spaces get their own widths and native spaces keep their metric
   require vertical.len == 4
   check vertical.pos[1].yAdvance == -1201
   check vertical.pos[2].yAdvance == -200
+
+test "GDEF keeps missing marks at the notdef advance and zeroes actual mark glyphs":
+  let cmap = buildCmap12(@[(0x0628'u32, 1'u32), (0x064e'u32, 2'u32)])
+  var tables = baseTables(cmap, [500'u16, 600'u16, 200'u16])
+  tables.add(("GPOS", buildGposKern(1, 2, -80)))
+  let missing = "\u0628\u0650"
+  let real = "\u0628\u064e"
+
+  let noGdef = buildFontRaw(tables)
+  check shapeText(noGdef, missing, @[]).pos[0].xAdv == 0
+
+  var gdef: seq[uint8]
+  gdef.putU32(0x00010000u32)
+  gdef.putU16(12) # GlyphClassDef offset.
+  for _ in 0 ..< 3:
+    gdef.putU16(0)
+  gdef.putU16(1)   # ClassDef format 1.
+  gdef.putU16(0)   # First glyph ID.
+  gdef.putU16(3)   # Three classes, starting with .notdef.
+  for cls in [1'u16, 1'u16, 3'u16]:
+    gdef.putU16(cls)
+  tables.add(("GDEF", gdef))
+  let withGdef = buildFontRaw(tables)
+
+  let missingResult = shapeText(withGdef, missing, @[])
+  require missingResult.gids == @[0'u32, 1'u32]
+  check missingResult.pos[0].xAdv == 500
+  let realResult = shapeText(withGdef, real, @[])
+  require realResult.gids == @[2'u32, 1'u32]
+  check realResult.pos[0].xAdv == 0

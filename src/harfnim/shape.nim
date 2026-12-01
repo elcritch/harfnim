@@ -21,6 +21,7 @@ import ./tag
 import ./unicode
 import ./varstore
 import ./ot/arabic
+import ./ot/coverage
 import ./ot/gpos
 import ./ot/gsub
 import ./ot/hangul
@@ -463,13 +464,14 @@ proc applyDefaultGpos*(buf: var Buffer, gpos: GposData, scriptTag,
     buf.setMasks(v, m, f.start, f.stop)
     buf.applyPosLookups(gpos, lks, m, scale, store, coords)
 
-proc zeroMarkWidths*(buf: var Buffer, adjust: bool) =
-  ## Zeroes mark advances, shifting offsets when adjusting.
+proc zeroMarkWidths(buf: var Buffer, adjust: bool, classes: Option[ClassDef]) =
+  const GdefMark = 3'u32
   let horiz = buf.direction.isHorizontal()
-  for i in 0 ..< min(buf.len, buf.info.len):
-    if i >= buf.pos.len:
-      break
-    if buf.info[i].isMarkGlyph():
+  for i in 0 ..< min(buf.len, min(buf.info.len, buf.pos.len)):
+    let glyph = buf.info[i]
+    let isMark = if classes.isSome: classes.get.classOf(glyph.glyphId) == GdefMark
+      else: glyph.isMarkGlyph()
+    if isMark:
       if adjust:
         if horiz:
           buf.pos[i].xOffset -= buf.pos[i].xAdvance
@@ -477,6 +479,10 @@ proc zeroMarkWidths*(buf: var Buffer, adjust: bool) =
           buf.pos[i].yOffset -= buf.pos[i].yAdvance
       buf.pos[i].xAdvance = 0i32
       buf.pos[i].yAdvance = 0i32
+
+proc zeroMarkWidths*(buf: var Buffer, adjust: bool) =
+  ## Zeroes advances of marks classified in the buffer, optionally shifting offsets.
+  buf.zeroMarkWidths(adjust, none(ClassDef))
 
 proc recategorizeMarks*(buf: var Buffer) =
   ## Maps script-specific combining classes to fallback placement classes.
@@ -848,7 +854,7 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   if not useMorx:
     let adjust = gposOpt.isNone and (not kernRan or not hasCrossKern) and
       buf.direction.isForward()
-    buf.zeroMarkWidths(adjust)
+    buf.zeroMarkWidths(adjust, sf.glyphClasses())
   buf.zeroWidthDefaultIgnorables()
   buf.propagateAttachmentOffsets()
   if fallbackAllowed:

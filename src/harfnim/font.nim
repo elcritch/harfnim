@@ -8,6 +8,7 @@ import ./scale
 import ./sfnt
 import ./tag
 import ./variations
+import ./ot/coverage
 import ./ot/gpos
 import ./ot/gsub
 import ./ot/kern
@@ -60,6 +61,7 @@ type
     ## Shared outline cache.
     layout*: LayoutTables
     ## Shared layout table cache.
+    glyphClasses: Option[ClassDef]
     varCoords*: seq[float32]
     ## Normalized variation coordinates.
     ttTag*: int
@@ -75,6 +77,18 @@ proc nextShaperTag(): int =
   result = shaperTagCounter
   inc shaperTagCounter
 
+proc readGlyphClasses(font: SfntFont): Option[ClassDef] =
+  let gdef = font.tableData(tagFromStr("GDEF").toU32())
+  if not gdef.ok or gdef.len < 12 or gdef.offset < 0 or
+      gdef.offset > font.bytes.len - gdef.len or readU16(font.bytes, gdef.offset) != 1:
+    return none(ClassDef)
+  let classOffset = int(readU16(font.bytes, gdef.offset + 4))
+  if classOffset >= 12:
+    let classes = parseClassDef(
+      font.bytes.toOpenArray(gdef.offset, gdef.offset + gdef.len - 1), classOffset)
+    if not classes.isNone:
+      return some(classes)
+
 proc newShaperFont*(font: SfntFont): ShaperFont =
   ## Creates a shaper handle over a parsed font.
   ShaperFont(
@@ -83,9 +97,14 @@ proc newShaperFont*(font: SfntFont): ShaperFont =
     scale: identityScale(int32(font.unitsPerEm)),
     outlineCache: newOutlineCache(),
     layout: LayoutTables(),
+    glyphClasses: readGlyphClasses(font),
     varCoords: newSeq[float32](font.fvarAxes.len),
     ttTag: nextShaperTag(),
   )
+
+proc glyphClasses*(f: ShaperFont): lent Option[ClassDef] {.inline.} =
+  ## Font-defined GDEF glyph classes, when the font supplies a class table.
+  f.glyphClasses
 
 proc cachedGsub*(f: ShaperFont): Option[GsubData] =
   ## GSUB parsed once per shaper (full-table parse costs milliseconds
