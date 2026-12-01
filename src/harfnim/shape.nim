@@ -642,6 +642,35 @@ proc fallbackPositionMarks*(buf: var Buffer, sf: ShaperFont) =
   ## Positions marks around a base glyph when no layout table positioned them.
   buf.fallbackPositionMarks(sf, buf.direction.isForward())
 
+proc finalizeGlyphFlags(buf: var Buffer) =
+  # Break and concatenation safety apply to the entire output cluster.
+  let produceTatweel = buf.flags.contains(ProduceSafeToInsertTatweel)
+  var allowed = GlyphFlags(DefinedGlyphFlagBits)
+  if not buf.flags.contains(ProduceUnsafeToConcat):
+    allowed = allowed and not UnsafeToConcat
+  if not produceTatweel:
+    allowed = allowed and not SafeToInsertTatweel
+
+  let count = min(buf.len, buf.info.len)
+  var first = 0
+  while first < count:
+    let cluster = buf.info[first].cluster
+    var flags = buf.info[first].flagsOf()
+    var after = first + 1
+    while after < count and buf.info[after].cluster == cluster:
+      flags = flags or buf.info[after].flagsOf()
+      inc after
+
+    if produceTatweel and flags.isSafeToInsertTatweel():
+      if flags.isUnsafeToBreak():
+        flags = flags and not SafeToInsertTatweel
+      else:
+        flags = flags or UnsafeToBreak or UnsafeToConcat
+    let mask = uint32(flags and allowed)
+    for i in first ..< after:
+      buf.info[i].mask = (buf.info[i].mask and not DefinedGlyphFlagBits) or mask
+    first = after
+
 proc shapePlan*(font: ShaperFont, buf: var Buffer,
     features: openArray[Feature]): ShapePlan =
   ## Guesses segment properties and builds a plan. The script tag
@@ -866,6 +895,7 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
     # stch justification expands recorded stretch runs after the visual
     # reorder, mirroring harfrust postprocess_glyphs_arabic.
     applyStch(sf, buf)
+  buf.finalizeGlyphFlags()
   buf.deallocateGsubGposVars()
 
 proc shape*(font: ShaperFont, buf: var Buffer,

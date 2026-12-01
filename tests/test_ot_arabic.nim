@@ -248,6 +248,27 @@ test "arabic joining stops at spaces, punctuation, and non-joiners":
     check not b.info[2].unsafeToBreak()
     check b.info[4].unsafeToBreak()
 
+test "arabic shaping marks every glyph in a joined cluster unsafe to break":
+  let cmap = buildCmap(@[(0x0628u16, 10u16), (0x064Eu16, 11u16)])
+  let font = parseFont(buildFontRaw(baseTables(cmap)))
+  var sf = newShaperFont(font)
+  for flags in [BufferFlags(0), ProduceUnsafeToConcat]:
+    var b = newBuffer()
+    b.flags = flags
+    b.pushStr("\u0628\u0628\u064e\u0628")
+
+    sf.shape(b, @[])
+
+    require b.len == 4
+    check b.info[0].cluster == 6u32
+    check b.info[1].cluster == 2u32
+    check b.info[2].cluster == 2u32
+    check b.info[3].cluster == 0u32
+    for i in 0 ..< 3:
+      check b.info[i].unsafeToBreak()
+      check b.info[i].unsafeToConcat() == flags.contains(ProduceUnsafeToConcat)
+    check not b.info[3].unsafeToBreak()
+
 test "arabic gsub applies joining features":
   # ALEF alone is isol: U+0627 -> gid 10, isol form -> gid 20.
   let cmap = buildCmap(@[(0x0627u16, 10u16)])
