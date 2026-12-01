@@ -131,6 +131,43 @@ proc setBaseAdvances(b: var Buffer, sf: ShaperFont) =
       if i < b.info.len and i < b.pos.len:
         b.pos[i].yAdvance = sf.vAdvance(newGlyphId(b.info[i].glyphId))
 
+proc setFallbackSpaceAdvances(buf: var Buffer, sf: ShaperFont) =
+  # Normalization records which space separators use a substitute glyph.
+  let horizontal = buf.direction.isHorizontal()
+  let upem = int32(sf.unitsPerEm)
+  let em = int64(if horizontal: sf.scale.scaleX(upem) else: sf.scale.scaleY(upem))
+  let sign = if horizontal: 1'i64 else: -1'i64
+  let invisible = buf.invisibleGlyph()
+  for i in 0 ..< buf.len:
+    let kind = buf.info[i].unicodeSpaceFallbackType()
+    if kind != SpaceNotSpace and not buf.info[i].ligated():
+      var advance = int64(if horizontal: buf.pos[i].xAdvance else: buf.pos[i].yAdvance)
+      if invisible.isSome and invisible.get.value != 0 and
+          buf.info[i].glyphId == invisible.get.value:
+        advance = sign * (em div 4)
+      case kind
+      of SpaceEm, SpaceEm2, SpaceEm3, SpaceEm4, SpaceEm5, SpaceEm6, SpaceEm16:
+        let divisor = int64(kind)
+        advance = sign * ((em + divisor div 2) div divisor)
+      of Space4Em18:
+        advance = sign * ((em * 4) div 18)
+      of SpaceFigure, SpacePunctuation:
+        let candidates = if kind == SpaceFigure: "0123456789" else: ".,"
+        for ch in candidates:
+          let glyph = sf.nominalGlyph(uint32(ch))
+          if glyph.isSome:
+            advance = int64(if horizontal: sf.hAdvance(glyph.get) else: sf.vAdvance(glyph.get))
+            break
+      of SpaceNarrow:
+        advance = advance div 2
+      else:
+        discard
+      let position = int32(clamp(advance, int64(low(int32)), int64(high(int32))))
+      if horizontal:
+        buf.pos[i].xAdvance = position
+      else:
+        buf.pos[i].yAdvance = position
+
 proc synthesizeGlyphClasses*(buf: var Buffer) =
   ## Fallback GDEF: bases vs marks from Unicode categories, mirroring
   ## harfrust synthesize_glyph_classes (used when the font has no GDEF).
@@ -722,6 +759,8 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   buf.clearPositions()
   buf.positionStart()
   setBaseAdvances(buf, sf)
+  if (buf.scratchFlags and ScratchFlagHasSpaceFallback) != 0:
+    buf.setFallbackSpaceAdvances(sf)
   if gposOpt.isSome:
     if useArabic:
       buf.applyDefaultGpos(gposOpt.get, plan.scriptTag, plan.langTag,
@@ -790,7 +829,6 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
     # stch justification expands recorded stretch runs after the visual
     # reorder, mirroring harfrust postprocess_glyphs_arabic.
     applyStch(sf, buf)
-  # TODO: fallback spaces.
   buf.deallocateGsubGposVars()
 
 proc shape*(font: ShaperFont, buf: var Buffer,
