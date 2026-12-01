@@ -229,6 +229,25 @@ test "arabic joining assigns init/medi/fina/isol":
   check b.info[3].arabicAction() == ArabicMedi
   check b.info[4].arabicAction() == ArabicFina
 
+test "arabic joining stops at spaces, punctuation, and non-joiners":
+  for separator in [" ", "\u060c", "\u200c"]:
+    var b = newBuffer()
+    b.pushStr("\u0628" & separator & "\u0628\u064e\u0628")
+    var scratch = 0u32
+    for i in 0 ..< b.len:
+      b.info[i].initUnicodeProps(scratch)
+
+    b.arabicJoining()
+
+    check b.info[0].arabicAction() == ArabicIsol
+    check b.info[1].arabicAction() == ArabicNone
+    check b.info[2].arabicAction() == ArabicInit
+    check b.info[3].arabicAction() == ArabicNone
+    check b.info[4].arabicAction() == ArabicFina
+    check not b.info[1].unsafeToBreak()
+    check not b.info[2].unsafeToBreak()
+    check b.info[4].unsafeToBreak()
+
 test "arabic gsub applies joining features":
   # ALEF alone is isol: U+0627 -> gid 10, isol form -> gid 20.
   let cmap = buildCmap(@[(0x0627u16, 10u16)])

@@ -139,7 +139,7 @@ const StateTable*: array[7, array[6,
 proc colForJoining*(j: ArabicJoining): int =
   ## Maps a joining type to its state table column.
   case j
-  of ajU: -1
+  of ajU: 0
   of ajL: 1
   of ajR: 2
   of ajD: 3
