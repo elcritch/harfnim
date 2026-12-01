@@ -2,6 +2,7 @@ import std/options
 import unittest
 
 import harfnim
+import harfnim/ot/apply
 
 proc putU16(s: var seq[uint8], v: uint16) =
   s.add(uint8(v shr 8))
@@ -932,3 +933,26 @@ test "gpos out-of-range varidx is ignored":
   let kern = @[globalFeature(tagFromStr("kern"), 1)]
   check shapeGposVar(fontBytes, "A", kern, @[1.0f32]) ==
     @[(1u32, 620i32, 0i32)]
+
+test "gpos resolves mark chains against the final pen position":
+  for (direction, expected) in [(dirLeftToRight, 20'i32), (dirRightToLeft, 520'i32)]:
+    var buf = newBuffer()
+    buf.pushStr("A\u0301\u0300")
+    buf.direction = direction
+    buf.clearPositions()
+    buf.pos[0] = GlyphPosition(xAdvance: 500, xOffset: 20)
+    buf.pos[1] = GlyphPosition(xOffset: 500, yOffset: 15)
+    buf.pos[2] = GlyphPosition(xOffset: 30, yOffset: 25)
+    for i in 1 .. 2:
+      buf.pos[i].setAttachType(AttachMark)
+      buf.pos[i].setAttachChain(-1)
+    buf.scratchFlags = buf.scratchFlags or ScratchFlagHasGposAttachment
+
+    buf.propagateAttachmentOffsets()
+
+    check buf.pos[1].xOffset == expected
+    check buf.pos[2].xOffset == expected + 30
+    check buf.pos[1].yOffset == 15
+    check buf.pos[2].yOffset == 25
+    check buf.pos[1].attachChain() == 0
+    check buf.pos[2].attachChain() == 0

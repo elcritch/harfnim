@@ -46,16 +46,9 @@ const
 
   ArabicMarkTexts = ["بِسْمِ", "مُحَمَّد", "الْعَرَبِيَّةُ", "السَّلامُ"]
 
-  # Arabic mark-fallback differences on fonts without usable Arabic mark
-  # positioning: .notdef-only coverage (fallback runs on .notdef extents,
-  # with stacking/zeroing differences) plus MarkLig-only or missing GPOS.
+  # Remaining mark-advance differences on fonts that map Arabic to .notdef
+  # and provide OpenType positioning for other scripts.
   FallbackMarkDiffs = [
-    ("Georgia.ttf", "بِسْمِ"), ("Georgia.ttf", "مُحَمَّد"),
-    ("Georgia.ttf", "الْعَرَبِيَّةُ"), ("Georgia.ttf", "السَّلامُ"),
-    ("Geneva.ttf", "بِسْمِ"), ("Geneva.ttf", "مُحَمَّد"),
-    ("Geneva.ttf", "الْعَرَبِيَّةُ"), ("Geneva.ttf", "السَّلامُ"),
-    ("Helvetica.ttc", "بِسْمِ"), ("Helvetica.ttc", "مُحَمَّد"),
-    ("Helvetica.ttc", "الْعَرَبِيَّةُ"), ("Helvetica.ttc", "السَّلامُ"),
     ("Verdana.ttf", "بِسْمِ"), ("Verdana.ttf", "مُحَمَّد"),
     ("Verdana.ttf", "الْعَرَبِيَّةُ"), ("Verdana.ttf", "السَّلامُ"),
     ("Trebuchet MS.ttf", "بِسْمِ"), ("Trebuchet MS.ttf", "مُحَمَّد"),

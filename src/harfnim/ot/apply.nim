@@ -811,7 +811,7 @@ proc saturatingAddI32(a, b: int32): int32 =
 
 proc saturatingSubI32(a, b: int32): int32 =
   # Saturating subtraction.
-  saturatingAddI32(a, -b)
+  int32(clamp(int64(a) - int64(b), int64(low(int32)), int64(high(int32))))
 
 proc lookupProps*(lookup: PosLookup): uint32 =
   ## Combines GPOS lookup flags with the mark filtering set.
@@ -1339,72 +1339,70 @@ proc applyCursive*(buf: var Buffer, sub: CursiveSub, props: uint32,
   buf.idx = curIdx + 1
   true
 
-proc propagateOne(buf: var Buffer, total: int, fwd: bool, i: int) =
-  # Propagates one attachment offset to its mark.
-  if i < 0 or i >= total:
+proc propagateOne(buf: var Buffer, total: int, forward: bool, index: int,
+    nestingLeft: int) =
+  let chain = int(buf.pos[index].attachChain())
+  let kind = buf.pos[index].attachType()
+  buf.pos[index].setAttachChain(0)
+  let parent = index + chain
+  if chain == 0 or parent < 0 or parent >= total or nestingLeft == 0:
     return
-  let chain = int(buf.pos[i].attachChain())
-  let kind = buf.pos[i].attachType()
-  buf.pos[i].setAttachChain(0)
-  let j = i + chain
-  if j < 0 or j >= total or chain == 0:
-    return
-    # Depth guard: single-level propagation suffices for our tests;
-    # deeper chains accumulate iteratively via repeated walks (TODO full).
-    let px = buf.pos[j].xOffset
-    let py = buf.pos[j].yOffset
-    if kind == AttachMark:
-      if buf.direction.isHorizontal():
-        buf.pos[i].xOffset = buf.pos[i].xOffset + px
-        # Subtract advances between base and mark.
-        if j < i:
-          if fwd:
-            var k = j
-            while k < i:
-              buf.pos[i].xOffset = buf.pos[i].xOffset - buf.pos[k].xAdvance
-              buf.pos[i].yOffset = buf.pos[i].yOffset - buf.pos[k].yAdvance
-              inc k
-          else:
-            var k = j + 1
-            while k <= i:
-              buf.pos[i].xOffset = buf.pos[i].xOffset + buf.pos[k].xAdvance
-              buf.pos[i].yOffset = buf.pos[i].yOffset + buf.pos[k].yAdvance
-              inc k
-        else:
-          if fwd:
-            var k = i
-            while k < j:
-              buf.pos[i].xOffset = buf.pos[i].xOffset + buf.pos[k].xAdvance
-              buf.pos[i].yOffset = buf.pos[i].yOffset + buf.pos[k].yAdvance
-              inc k
-          else:
-            var k = i + 1
-            while k <= j:
-              buf.pos[i].xOffset = buf.pos[i].xOffset - buf.pos[k].xAdvance
-              buf.pos[i].yOffset = buf.pos[i].yOffset - buf.pos[k].yAdvance
-              inc k
+
+  # Clearing each link before following it also terminates cycles.
+  if buf.pos[parent].attachChain() != 0:
+    buf.propagateOne(total, forward, parent, nestingLeft - 1)
+
+  let horizontal = buf.direction.isHorizontal()
+  case kind
+  of AttachMark:
+    if horizontal:
+      buf.pos[index].xOffset = saturatingAddI32(buf.pos[index].xOffset,
+        buf.pos[parent].xOffset)
+    else:
+      buf.pos[index].yOffset = saturatingAddI32(buf.pos[index].yOffset,
+        buf.pos[parent].yOffset)
+
+    let edge = if forward: 0 else: 1
+    let first = min(parent, index) + edge
+    let stop = max(parent, index) + edge
+    buf.maxOps -= stop - first
+    if buf.maxOps < 0:
+      buf.successful = false
+      return
+    let subtract = (parent < index) == forward
+    for i in first ..< stop:
+      if subtract:
+        buf.pos[index].xOffset = saturatingSubI32(buf.pos[index].xOffset,
+          buf.pos[i].xAdvance)
+        buf.pos[index].yOffset = saturatingSubI32(buf.pos[index].yOffset,
+          buf.pos[i].yAdvance)
       else:
-        buf.pos[i].yOffset = buf.pos[i].yOffset + py
-    elif kind == AttachCursive:
-      if buf.direction.isHorizontal():
-        buf.pos[i].yOffset = buf.pos[i].yOffset + py
-      else:
-        buf.pos[i].xOffset = buf.pos[i].xOffset + px
+        buf.pos[index].xOffset = saturatingAddI32(buf.pos[index].xOffset,
+          buf.pos[i].xAdvance)
+        buf.pos[index].yOffset = saturatingAddI32(buf.pos[index].yOffset,
+          buf.pos[i].yAdvance)
+  of AttachCursive:
+    if horizontal:
+      buf.pos[index].yOffset = saturatingAddI32(buf.pos[index].yOffset,
+        buf.pos[parent].yOffset)
+    else:
+      buf.pos[index].xOffset = saturatingAddI32(buf.pos[index].xOffset,
+        buf.pos[parent].xOffset)
+  else:
+    discard
 
 proc propagateAttachmentOffsets*(buf: var Buffer) =
-  ## Propagates attachment offsets forward and backward.
-  let total = min(buf.len, buf.pos.len)
+  ## Resolves GPOS attachment chains after glyph advances are final.
   if (buf.scratchFlags and ScratchFlagHasGposAttachment) == 0u32:
     return
-  let fwd = buf.direction.isForward()
-  if fwd:
-    for i in 0 ..< total:
-      if buf.pos[i].attachChain() != 0i16:
-        buf.propagateOne(total, fwd, i)
-  else:
-    for i in countdown(total - 1, 0):
-      if buf.pos[i].attachChain() != 0i16:
-        buf.propagateOne(total, fwd, i)
+  let total = min(buf.len, buf.pos.len)
+  let forward = buf.direction.isForward()
+  for offset in 0 ..< total:
+    if not buf.successful:
+      break
+    let index = if forward: offset else: total - offset - 1
+    if buf.pos[index].attachChain() != 0:
+      buf.propagateOne(total, forward, index, MaxNestingLevel)
 
 proc applyPosRecords(buf: var Buffer, gpos: GposData,
     records: seq[LookupRecord], positions: seq[int], matchEnd: int,
