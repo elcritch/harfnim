@@ -44,32 +44,6 @@ const
   ArabicFeatures = [""]
   MiscFeatures = [""]
 
-  ArabicMarkTexts = ["بِسْمِ", "مُحَمَّد", "الْعَرَبِيَّةُ", "السَّلامُ"]
-
-  # Arabic mark-fallback differences on fonts without usable Arabic mark
-  # positioning: .notdef-only coverage (fallback runs on .notdef extents,
-  # with stacking/zeroing differences) plus MarkLig-only or missing GPOS.
-  FallbackMarkDiffs = [
-    ("Georgia.ttf", "بِسْمِ"), ("Georgia.ttf", "مُحَمَّد"),
-    ("Georgia.ttf", "الْعَرَبِيَّةُ"), ("Georgia.ttf", "السَّلامُ"),
-    ("Geneva.ttf", "بِسْمِ"), ("Geneva.ttf", "مُحَمَّد"),
-    ("Geneva.ttf", "الْعَرَبِيَّةُ"), ("Geneva.ttf", "السَّلامُ"),
-    ("Helvetica.ttc", "بِسْمِ"), ("Helvetica.ttc", "مُحَمَّد"),
-    ("Helvetica.ttc", "الْعَرَبِيَّةُ"), ("Helvetica.ttc", "السَّلامُ"),
-    ("Verdana.ttf", "بِسْمِ"), ("Verdana.ttf", "مُحَمَّد"),
-    ("Verdana.ttf", "الْعَرَبِيَّةُ"), ("Verdana.ttf", "السَّلامُ"),
-    ("Trebuchet MS.ttf", "بِسْمِ"), ("Trebuchet MS.ttf", "مُحَمَّد"),
-    ("Trebuchet MS.ttf", "الْعَرَبِيَّةُ"),
-    ("Trebuchet MS.ttf", "السَّلامُ"),
-  ]
-
-proc expectedFailure(font, features, text, ours, hb: string): string =
-  let base = lastPathPart(font)
-  if features == "" and text in ArabicMarkTexts and
-      (base, text) in FallbackMarkDiffs:
-    return "fallback-mark-positioning"
-  return ""
-
 proc run(exe: string, args: seq[string],
     workdir: string = ""): tuple[output: string, code: int] =
   var cmd = exe.quoteShell
@@ -168,7 +142,7 @@ if only != "":
   cases = cases.filterIt(only in it.font or only in it.text or
     only in it.feats)
 
-var npass, nxfail, nfail = 0
+var npass, nfail = 0
 var failures: seq[Case] = @[]
 var failureOuts: seq[tuple[ours, hb: string]] = @[]
 for c in cases:
@@ -190,24 +164,14 @@ for c in cases:
     echo "HB-FAIL " & c.font & " " & c.text.escape
     continue
   if hrOut.strip() == hbOut.strip():
-    if expectedFailure(c.font, c.feats, c.text, "", "") != "":
-      echo "UNEXPECTED-PASS " & lastPathPart(c.font) & " " &
-        c.text.escape & " " & c.feats & " (remove from expected failures)"
-      inc nfail
-    else:
-      inc npass
+    inc npass
   else:
-    let reason = expectedFailure(c.font, c.feats, c.text, hrOut, hbOut)
-    if reason != "":
-      inc nxfail
-    else:
-      inc nfail
-      failures.add(c)
-      failureOuts.add((short(hrOut, 159), short(hbOut, 159)))
+    inc nfail
+    failures.add(c)
+    failureOuts.add((short(hrOut, 159), short(hbOut, 159)))
 
 echo ""
-echo $npass & " pass, " & $nfail & " fail, " & $nxfail &
-  " expected-fail (fallback-mark-positioning)"
+echo $npass & " pass, " & $nfail & " fail"
 for k, c in failures:
   echo "FAIL: " & lastPathPart(c.font) & " " & c.text.escape &
     " [" & c.feats & "]"

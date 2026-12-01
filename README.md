@@ -146,9 +146,8 @@ clue build tools/conformance.nim --out:/tmp/conformance
 /tmp/conformance --hr-shape /tmp/hr-shape --only "مرحبا"
 ```
 
-Known gaps are tracked as expected failures in the script
-(fallback mark positioning on fonts without usable
-Arabic mark data).
+The comparison includes Arabic fallback marks in fonts without Arabic glyphs.
+A mismatch exits nonzero and prints both shaping results.
 
 ### ❤ Contributions & Support
 - 🐛 Found a bug? [Create a new Issue](https://github.com/nimbase/harfnim/issues)

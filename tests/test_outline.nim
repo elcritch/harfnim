@@ -383,6 +383,26 @@ proc csSquare(): seq[uint8] =
 # glyf tests
 # --------------------------------------------------------------------------
 
+test "fallback places kasra below and stacks consecutive marks above the base":
+  let glyph = simpleGlyph(@[(100i32, 0i32, true), (500i32, 0i32, true),
+    (300i32, 600i32, true)], @[2])
+  let loca = buildLocaShort(@[0, glyph.len, glyph.len])
+  let font = newShaperFont(parseFont(buildTtf(2, loca, glyph)))
+  for (text, offsets) in [
+    ("\u0628\u0651\u0650", [-662'i32, 662'i32]),
+    ("\u0628\u0651\u064e", [1324'i32, 662'i32]),
+  ]:
+    var buffer = newBuffer()
+    buffer.pushStr(text)
+    font.shape(buffer)
+    require buffer.len == 3
+    check buffer.pos[0].yOffset == offsets[0]
+    check buffer.pos[1].yOffset == offsets[1]
+    check buffer.pos[0].xOffset == -50
+    check buffer.pos[0].xAdvance == 0
+    check buffer.pos[1].xAdvance == 0
+    check buffer.pos[2].xAdvance == 500
+
 test "glyf triangle emits lines":
   let tri = simpleGlyph(@[(0i32, 0i32, true), (100i32, 0i32, true),
     (50i32, 100i32, true)], @[2])

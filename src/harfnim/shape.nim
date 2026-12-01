@@ -21,6 +21,7 @@ import ./tag
 import ./unicode
 import ./varstore
 import ./ot/arabic
+import ./ot/coverage
 import ./ot/gpos
 import ./ot/gsub
 import ./ot/hangul
@@ -130,6 +131,43 @@ proc setBaseAdvances(b: var Buffer, sf: ShaperFont) =
     for i in 0 ..< b.len:
       if i < b.info.len and i < b.pos.len:
         b.pos[i].yAdvance = sf.vAdvance(newGlyphId(b.info[i].glyphId))
+
+proc setFallbackSpaceAdvances(buf: var Buffer, sf: ShaperFont) =
+  # Normalization records which space separators use a substitute glyph.
+  let horizontal = buf.direction.isHorizontal()
+  let upem = int32(sf.unitsPerEm)
+  let em = int64(if horizontal: sf.scale.scaleX(upem) else: sf.scale.scaleY(upem))
+  let sign = if horizontal: 1'i64 else: -1'i64
+  let invisible = buf.invisibleGlyph()
+  for i in 0 ..< buf.len:
+    let kind = buf.info[i].unicodeSpaceFallbackType()
+    if kind != SpaceNotSpace and not buf.info[i].ligated():
+      var advance = int64(if horizontal: buf.pos[i].xAdvance else: buf.pos[i].yAdvance)
+      if invisible.isSome and invisible.get.value != 0 and
+          buf.info[i].glyphId == invisible.get.value:
+        advance = sign * (em div 4)
+      case kind
+      of SpaceEm, SpaceEm2, SpaceEm3, SpaceEm4, SpaceEm5, SpaceEm6, SpaceEm16:
+        let divisor = int64(kind)
+        advance = sign * ((em + divisor div 2) div divisor)
+      of Space4Em18:
+        advance = sign * ((em * 4) div 18)
+      of SpaceFigure, SpacePunctuation:
+        let candidates = if kind == SpaceFigure: "0123456789" else: ".,"
+        for ch in candidates:
+          let glyph = sf.nominalGlyph(uint32(ch))
+          if glyph.isSome:
+            advance = int64(if horizontal: sf.hAdvance(glyph.get) else: sf.vAdvance(glyph.get))
+            break
+      of SpaceNarrow:
+        advance = advance div 2
+      else:
+        discard
+      let position = int32(clamp(advance, int64(low(int32)), int64(high(int32))))
+      if horizontal:
+        buf.pos[i].xAdvance = position
+      else:
+        buf.pos[i].yAdvance = position
 
 proc synthesizeGlyphClasses*(buf: var Buffer) =
   ## Fallback GDEF: bases vs marks from Unicode categories, mirroring
@@ -426,13 +464,14 @@ proc applyDefaultGpos*(buf: var Buffer, gpos: GposData, scriptTag,
     buf.setMasks(v, m, f.start, f.stop)
     buf.applyPosLookups(gpos, lks, m, scale, store, coords)
 
-proc zeroMarkWidths*(buf: var Buffer, adjust: bool) =
-  ## Zeroes mark advances, shifting offsets when adjusting.
+proc zeroMarkWidths(buf: var Buffer, adjust: bool, classes: Option[ClassDef]) =
+  const GdefMark = 3'u32
   let horiz = buf.direction.isHorizontal()
-  for i in 0 ..< min(buf.len, buf.info.len):
-    if i >= buf.pos.len:
-      break
-    if buf.info[i].isMarkGlyph():
+  for i in 0 ..< min(buf.len, min(buf.info.len, buf.pos.len)):
+    let glyph = buf.info[i]
+    let isMark = if classes.isSome: classes.get.classOf(glyph.glyphId) == GdefMark
+      else: glyph.isMarkGlyph()
+    if isMark:
       if adjust:
         if horiz:
           buf.pos[i].xOffset -= buf.pos[i].xAdvance
@@ -441,18 +480,21 @@ proc zeroMarkWidths*(buf: var Buffer, adjust: bool) =
       buf.pos[i].xAdvance = 0i32
       buf.pos[i].yAdvance = 0i32
 
+proc zeroMarkWidths*(buf: var Buffer, adjust: bool) =
+  ## Zeroes advances of marks classified in the buffer, optionally shifting offsets.
+  buf.zeroMarkWidths(adjust, none(ClassDef))
+
 proc recategorizeMarks*(buf: var Buffer) =
-  ## Buckets stray combining classes into above or below.
+  ## Maps script-specific combining classes to fallback placement classes.
+  const classes = modifiedCombiningClassTable
   for i in 0 ..< min(buf.len, buf.info.len):
     if buf.info[i].generalCategory() == GcNonSpacingMark:
-      var c = buf.info[i].modifiedCombiningClass()
-      case c
-      of 27u8, 28u8, 30u8, 31u8, 33u8, 34u8, 35u8, 36u8:
-        buf.info[i].setModifiedCombiningClass(CcAbove)
-      of 29u8, 32u8:
-        buf.info[i].setModifiedCombiningClass(CcBelow)
-      else:
-        discard
+      let placement = case buf.info[i].modifiedCombiningClass()
+        of classes[29], classes[32]: CcBelow # Arabic kasratan and kasra.
+        of classes[27], classes[28], classes[30], classes[31], classes[33],
+            classes[34], classes[35], classes[36]: CcAbove
+        else: continue
+      buf.info[i].setModifiedCombiningClass(placement)
 
 proc hideDefaultIgnorables(buf: var Buffer, sf: ShaperFont) =
   ## Mirrors harfrust hide_default_ignorables: default ignorables take
@@ -493,67 +535,141 @@ proc zeroWidthDefaultIgnorables*(buf: var Buffer) =
       else:
         buf.pos[i].yOffset = 0i32
 
-proc fallbackPositionMarks*(buf: var Buffer, sf: ShaperFont) =
-  ## Simplified HarfBuzz fallback mark positioning for horizontal text:
-  ## center above/below marks over the previous base using extents.
+func clampPosition(value: int64): int32 =
+  int32(clamp(value, int64(low(int32)), int64(high(int32))))
+
+func fallbackMarkX(mark: GlyphExtents, width: int64, placement: uint8,
+    forward: bool): int64 =
+  let bearing = int64(mark.xBearing)
+  case placement
+  of CcAttachedBelowLeft, CcBelowLeft, CcAboveLeft:
+    -bearing
+  of CcAttachedAboveRight, CcBelowRight, CcAboveRight:
+    width - int64(mark.width) - bearing
+  of CcDoubleBelow, CcDoubleAbove:
+    let edge = if forward: width else: 0'i64
+    edge - int64(mark.width) div 2 - bearing
+  else:
+    (width - int64(mark.width)) div 2 - bearing
+
+proc fallbackMarkY(mark: GlyphExtents, top, bottom: var int64, gap: int64,
+    placement: uint8): int64 =
+  let markTop = int64(mark.yBearing)
+  let markBottom = markTop + int64(mark.height)
+  case placement
+  of CcAttachedBelowLeft, CcAttachedBelow, CcBelowLeft, CcBelow, CcBelowRight,
+      CcDoubleBelow:
+    if placement notin {CcAttachedBelowLeft, CcAttachedBelow}:
+      bottom -= gap
+    result = bottom - markTop
+    if (gap > 0) == (result > 0):
+      result = 0
+    bottom = markBottom + result
+  of CcAttachedAbove, CcAttachedAboveRight, CcAboveLeft, CcAbove, CcAboveRight,
+      CcDoubleAbove:
+    if placement notin {CcAttachedAbove, CcAttachedAboveRight}:
+      top += gap
+    result = top - markBottom
+    if (gap > 0) != (result > 0):
+      result -= result div 2
+    top = markTop + result
+  else:
+    discard
+
+proc positionFallbackCluster(buf: var Buffer, sf: ShaperFont, base, stop: int,
+    gap: int64, adjust: bool) =
+  buf.unsafeToBreakRange(some(base), some(stop))
+  let gid = newGlyphId(buf.info[base].glyphId)
+  let bounds = sf.glyphExtents(gid)
+  if bounds.isNone:
+    for i in base + 1 ..< stop:
+      if buf.info[i].generalCategory() == GcNonSpacingMark:
+        if adjust:
+          buf.pos[i].xOffset = clampPosition(
+            int64(buf.pos[i].xOffset) - int64(buf.pos[i].xAdvance))
+        buf.pos[i].xAdvance = 0
+        buf.pos[i].yAdvance = 0
+    return
+
+  let width = int64(sf.hAdvance(gid))
+  let forward = buf.direction.isForward()
+  let baseTop = int64(bounds.get.yBearing) + int64(buf.pos[base].yOffset)
+  let baseBottom = baseTop + int64(bounds.get.height)
+  let penDirection = if forward: -1'i64 else: 1'i64
+  var penX = if forward: -int64(buf.pos[base].xAdvance) else: 0'i64
+  var penY = if forward: -int64(buf.pos[base].yAdvance) else: 0'i64
+  var previousClass = CcInvalid
+  var top = baseTop
+  var bottom = baseBottom
+  for i in base + 1 ..< stop:
+    let placement = buf.info[i].modifiedCombiningClass()
+    if placement == 0 or buf.info[i].isInfoDefaultIgnorable():
+      penX += penDirection * int64(buf.pos[i].xAdvance)
+      penY += penDirection * int64(buf.pos[i].yAdvance)
+    else:
+      if placement != previousClass:
+        top = baseTop
+        bottom = baseBottom
+        previousClass = placement
+      let mark = sf.glyphExtents(newGlyphId(buf.info[i].glyphId))
+      if mark.isSome:
+        buf.pos[i].xOffset = clampPosition(penX + fallbackMarkX(mark.get, width,
+          placement, forward))
+        buf.pos[i].yOffset = clampPosition(penY + fallbackMarkY(mark.get, top,
+          bottom, gap, placement))
+      else:
+        buf.pos[i].xOffset = clampPosition(penX + int64(buf.pos[i].xOffset))
+        buf.pos[i].yOffset = clampPosition(penY + int64(buf.pos[i].yOffset))
+      buf.pos[i].xAdvance = 0
+      buf.pos[i].yAdvance = 0
+
+proc fallbackPositionMarks(buf: var Buffer, sf: ShaperFont, adjust: bool) =
   if not buf.direction.isHorizontal():
     return
-  let yGap = sf.scale.scaleY(int32(sf.unitsPerEm) div 16)
-  var i = 0
-  while i < min(buf.len, buf.info.len):
-    if not buf.info[i].isMarkGlyph():
-      inc i
-      continue
-    # Find base: previous non-mark glyph.
-    var b = i - 1
-    while b >= 0 and buf.info[b].isMarkGlyph():
-      dec b
-    if b < 0:
-      inc i
-      continue
-    let baseGid = newGlyphId(buf.info[b].glyphId)
-    let markGid = newGlyphId(buf.info[i].glyphId)
-    let baseExt = sf.glyphExtents(baseGid)
-    let markExt = sf.glyphExtents(markGid)
-    if baseExt.isNone or markExt.isNone:
-      buf.pos[i].xAdvance = 0i32
-      buf.pos[i].yAdvance = 0i32
-      inc i
-      continue
-    let be = baseExt.get
-    let me = markExt.get
-    let cc = buf.info[i].modifiedCombiningClass()
-    var xOff = be.xBearing + (be.width - me.width) div 2 - me.xBearing
-    # Left/right variants.
-    case cc
-    of CcAttachedBelowLeft, CcBelowLeft, CcAboveLeft:
-      xOff = be.xBearing - me.xBearing
-    of CcAttachedAboveRight, CcBelowRight, CcAboveRight:
-      xOff = be.xBearing + be.width - me.width - me.xBearing
-    of CcDoubleBelow, CcDoubleAbove:
-      if buf.direction.isForward():
-        xOff = be.xBearing + be.width - me.width div 2 - me.xBearing
+  let gap = int64(sf.scale.scaleY(int32(sf.unitsPerEm)) div 16)
+  let count = min(buf.len, min(buf.info.len, buf.pos.len))
+  var base = -1
+  for i in 0 ..< count:
+    let glyph = buf.info[i]
+    if not (glyph.isUnicodeMark() or glyph.isHidden() or glyph.isInfoDefaultIgnorable()):
+      if base >= 0 and i > base + 1:
+        buf.positionFallbackCluster(sf, base, i, gap, adjust)
+      base = i
+  if base >= 0 and count > base + 1:
+    buf.positionFallbackCluster(sf, base, count, gap, adjust)
+
+proc fallbackPositionMarks*(buf: var Buffer, sf: ShaperFont) =
+  ## Positions marks around a base glyph when no layout table positioned them.
+  buf.fallbackPositionMarks(sf, buf.direction.isForward())
+
+proc finalizeGlyphFlags(buf: var Buffer) =
+  # Break and concatenation safety apply to the entire output cluster.
+  let produceTatweel = buf.flags.contains(ProduceSafeToInsertTatweel)
+  var allowed = GlyphFlags(DefinedGlyphFlagBits)
+  if not buf.flags.contains(ProduceUnsafeToConcat):
+    allowed = allowed and not UnsafeToConcat
+  if not produceTatweel:
+    allowed = allowed and not SafeToInsertTatweel
+
+  let count = min(buf.len, buf.info.len)
+  var first = 0
+  while first < count:
+    let cluster = buf.info[first].cluster
+    var flags = buf.info[first].flagsOf()
+    var after = first + 1
+    while after < count and buf.info[after].cluster == cluster:
+      flags = flags or buf.info[after].flagsOf()
+      inc after
+
+    if produceTatweel and flags.isSafeToInsertTatweel():
+      if flags.isUnsafeToBreak():
+        flags = flags and not SafeToInsertTatweel
       else:
-        xOff = be.xBearing - me.width div 2 - me.xBearing
-    else:
-      discard
-    var yOff = 0i32
-    case cc
-    of CcBelowLeft, CcBelow, CcBelowRight, CcAttachedBelowLeft,
-        CcAttachedBelow, CcDoubleBelow:
-      yOff = (be.yBearing + be.height) - me.yBearing - yGap
-      if (yGap > 0) == (yOff > 0):
-        yOff = 0i32
-    of CcAboveLeft, CcAbove, CcAboveRight, CcAttachedAbove,
-        CcAttachedAboveRight, CcDoubleAbove:
-      yOff = be.yBearing - (me.yBearing + me.height) + yGap
-    else:
-      yOff = be.yBearing - (me.yBearing + me.height) + yGap
-    buf.pos[i].xOffset = xOff
-    buf.pos[i].yOffset = yOff
-    buf.pos[i].xAdvance = 0i32
-    buf.pos[i].yAdvance = 0i32
-    inc i
+        flags = flags or UnsafeToBreak or UnsafeToConcat
+    let mask = uint32(flags and allowed)
+    for i in first ..< after:
+      buf.info[i].mask = (buf.info[i].mask and not DefinedGlyphFlagBits) or mask
+    first = after
 
 proc shapePlan*(font: ShaperFont, buf: var Buffer,
     features: openArray[Feature]): ShapePlan =
@@ -666,7 +782,6 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   buf.setContentType(some(contentGlyphs))
   buf.allocateGsubGposVars()
   synthesizeGlyphClasses(buf)
-  recategorizeMarks(buf)
   if useMorx and morxOpt.isSome:
     let featOpt = sf.cachedFeat()
     let featList = if featOpt.isSome: featOpt.get else: @[]
@@ -722,6 +837,8 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   buf.clearPositions()
   buf.positionStart()
   setBaseAdvances(buf, sf)
+  if (buf.scratchFlags and ScratchFlagHasSpaceFallback) != 0:
+    buf.setFallbackSpaceAdvances(sf)
   if gposOpt.isSome:
     if useArabic:
       buf.applyDefaultGpos(gposOpt.get, plan.scriptTag, plan.langTag,
@@ -762,35 +879,23 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   let fallbackAllowed = not gposOpt.isSome and shaper != skThai and
     shaper != skIndic and shaper != skKhmer and shaper != skMyanmar and
     shaper != skUse and (not kernRan or not hasCrossKern)
-  # Late mark zeroing (arabic/hebrew/default) when GPOS did not attach.
-  # The morx path keeps mark advances (harfrust DUMBER shaper: no mark
-  # advance zeroing and no fallback positioning).
-  let noAttach =
-    (buf.scratchFlags and ScratchFlagHasGposAttachment) == 0u32
-  if noAttach and not useMorx:
-    buf.zeroMarkWidths(buf.direction.isForward())
+  # Attachment offsets use the final advances, including zero-width marks.
+  if not useMorx:
+    let adjust = gposOpt.isNone and (not kernRan or not hasCrossKern) and
+      buf.direction.isForward()
+    buf.zeroMarkWidths(adjust, sf.glyphClasses())
   buf.zeroWidthDefaultIgnorables()
   buf.propagateAttachmentOffsets()
-  # The morx path skips all of this (harfrust DUMBER shaper): marks
-  # keep their advances, with no fallback positioning.
-  if not useMorx:
-    if noAttach and fallbackAllowed:
-      # Fallback mark positioning when no GPOS attachment happened.
-      buf.fallbackPositionMarks(sf)
-    else:
-      # Marks without GPOS attachment still get zero advances.
-      for i in 0 ..< min(buf.len, buf.info.len):
-        if i < buf.pos.len and buf.info[i].isMarkGlyph():
-          if buf.pos[i].attachChain() == 0i16:
-            buf.pos[i].xAdvance = 0i32
-            buf.pos[i].yAdvance = 0i32
+  if fallbackAllowed:
+    buf.recategorizeMarks()
+    buf.fallbackPositionMarks(sf, not useMorx and buf.direction.isForward())
   if buf.direction.isBackward():
     buf.reverse()
   if useArabic:
     # stch justification expands recorded stretch runs after the visual
     # reorder, mirroring harfrust postprocess_glyphs_arabic.
     applyStch(sf, buf)
-  # TODO: fallback spaces.
+  buf.finalizeGlyphFlags()
   buf.deallocateGsubGposVars()
 
 proc shape*(font: ShaperFont, buf: var Buffer,

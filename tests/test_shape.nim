@@ -51,6 +51,22 @@ proc buildCmapSingle(): seq[uint8] =
   result.putU16(0u16)
   result.putU16(0u16)
 
+proc buildCmap12(mappings: openArray[tuple[codepoint, glyph: uint32]]): seq[uint8] =
+  result.putU16(0u16)
+  result.putU16(1u16)
+  result.putU16(3u16)
+  result.putU16(10u16)
+  result.putU32(12u32)
+  result.putU16(12u16)
+  result.putU16(0u16)
+  result.putU32(uint32(16 + mappings.len * 12))
+  result.putU32(0u32)
+  result.putU32(uint32(mappings.len))
+  for (codepoint, glyph) in mappings:
+    result.putU32(codepoint)
+    result.putU32(codepoint)
+    result.putU32(glyph)
+
 proc buildFontRaw(tables: seq[tuple[name: string, data: seq[uint8]]]): seq[
     uint8] =
   result = @[]
@@ -72,7 +88,8 @@ proc buildFontRaw(tables: seq[tuple[name: string, data: seq[uint8]]]): seq[
     result.add(data)
     result.pad4()
 
-proc baseTables(cmap: seq[uint8]): seq[tuple[name: string, data: seq[uint8]]] =
+proc baseTables(cmap: seq[uint8], advances: openArray[uint16] = [500'u16, 600'u16]):
+    seq[tuple[name: string, data: seq[uint8]]] =
   var head = newSeq[uint8]()
   head.putU32(0x00010000u32)
   head.putU32(0u32)
@@ -97,15 +114,14 @@ proc baseTables(cmap: seq[uint8]): seq[tuple[name: string, data: seq[uint8]]] =
   hhea.putU16(600u16)
   for _ in 0 ..< 11:
     hhea.putI16(0i16)
-  hhea.putU16(2u16)
+  hhea.putU16(uint16(advances.len))
   var maxp = newSeq[uint8]()
   maxp.putU32(0x00005000u32)
   maxp.putU16(12u16)
   var hmtx = newSeq[uint8]()
-  hmtx.putU16(500u16)
-  hmtx.putI16(0i16)
-  hmtx.putU16(600u16)
-  hmtx.putI16(10i16)
+  for i, advance in advances:
+    hmtx.putU16(advance)
+    hmtx.putI16(if i == 0: 0i16 else: 10i16)
   var loca = @[0u8, 0u8, 0u8, 0u8]
   @[("head", head), ("hhea", hhea), ("maxp", maxp), ("hmtx", hmtx),
     ("cmap", cmap), ("loca", loca)]
@@ -263,3 +279,56 @@ test "shape applies gsub then gpos in order":
   check gids2 == @[10u32, 2u32]
   check pos2[0].xAdv == 600i32
   check pos2[1].xAdv == 600i32
+
+test "substitute spaces get their own widths and native spaces keep their metrics":
+  let cmap = buildCmap12(@[(32'u32, 1'u32), (44'u32, 4'u32), (49'u32, 3'u32),
+    (65'u32, 2'u32), (0x2009'u32, 5'u32)])
+  let fontBytes = buildFontRaw(baseTables(cmap,
+    [500'u16, 600'u16, 700'u16, 440'u16, 190'u16, 290'u16]))
+  let text = "A\u2003\u2002\u2006\u200A\u2007\u2008\u202F\u205F\u2009A"
+  let (gids, positions) = shapeText(fontBytes, text, @[])
+  check gids == @[2'u32, 1, 1, 1, 1, 1, 1, 1, 1, 5, 2]
+  let expected = [700'i32, 1000, 500, 167, 63, 440, 190, 300, 222, 290, 700]
+  require positions.len == expected.len
+  for i, advance in expected:
+    check positions[i].xAdv == advance
+
+  var font = newShaperFont(parseFont(fontBytes))
+  font.setScaleSeparate(800, 1201)
+  var vertical = newBuffer()
+  vertical.direction = dirTopToBottom
+  vertical.pushStr("A\u2003\u2006A")
+  font.shape(vertical)
+  require vertical.len == 4
+  check vertical.pos[1].yAdvance == -1201
+  check vertical.pos[2].yAdvance == -200
+
+test "GDEF keeps missing marks at the notdef advance and zeroes actual mark glyphs":
+  let cmap = buildCmap12(@[(0x0628'u32, 1'u32), (0x064e'u32, 2'u32)])
+  var tables = baseTables(cmap, [500'u16, 600'u16, 200'u16])
+  tables.add(("GPOS", buildGposKern(1, 2, -80)))
+  let missing = "\u0628\u0650"
+  let real = "\u0628\u064e"
+
+  let noGdef = buildFontRaw(tables)
+  check shapeText(noGdef, missing, @[]).pos[0].xAdv == 0
+
+  var gdef: seq[uint8]
+  gdef.putU32(0x00010000u32)
+  gdef.putU16(12) # GlyphClassDef offset.
+  for _ in 0 ..< 3:
+    gdef.putU16(0)
+  gdef.putU16(1)   # ClassDef format 1.
+  gdef.putU16(0)   # First glyph ID.
+  gdef.putU16(3)   # Three classes, starting with .notdef.
+  for cls in [1'u16, 1'u16, 3'u16]:
+    gdef.putU16(cls)
+  tables.add(("GDEF", gdef))
+  let withGdef = buildFontRaw(tables)
+
+  let missingResult = shapeText(withGdef, missing, @[])
+  require missingResult.gids == @[0'u32, 1'u32]
+  check missingResult.pos[0].xAdv == 500
+  let realResult = shapeText(withGdef, real, @[])
+  require realResult.gids == @[2'u32, 1'u32]
+  check realResult.pos[0].xAdv == 0
