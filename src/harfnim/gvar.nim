@@ -62,8 +62,8 @@ proc hasData*(c: GvarContext): bool =
 type
   Cursor = object
     # Bounded gvar byte cursor.
-    bytes: seq[uint8]
-    # Input bytes.
+    bytes {.cursor.}: seq[uint8]
+    # Borrows input bytes for the duration of a parse or delta application.
     pos: int
     # Read offset.
     limit: int
@@ -314,7 +314,7 @@ proc applyGvarDeltas*(ctx: GvarContext, gid, numPoints: int,
   ## data is a successful no-op.
   if not ctx.hasData():
     return true
-  let g = ctx.table
+  let g {.cursor.} = ctx.table
   if gid < 0 or gid >= g.glyphOffsets.len - 1:
     return true
   let off0 = g.glyphOffsets[gid]
