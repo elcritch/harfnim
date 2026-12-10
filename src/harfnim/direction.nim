@@ -30,21 +30,21 @@ proc directionForScript*(s: Script): tuple[ok: bool, dir: Direction] =
   else:
     (true, dirLeftToRight)
 
-proc isHorizontal*(d: Direction): bool =
+proc isHorizontal*(d: Direction): bool {.inline.} =
   ## True for left to right and right to left.
   d == dirLeftToRight or d == dirRightToLeft
 
-proc isVertical*(d: Direction): bool =
+proc isVertical*(d: Direction): bool {.inline.} =
   ## True for top to bottom and bottom to top.
   not d.isHorizontal() and d != dirInvalid
 
-proc isForward*(d: Direction): bool =
+proc isForward*(d: Direction): bool {.inline.} =
   ## True for left to right and top to bottom.
   case d
   of dirLeftToRight, dirTopToBottom: true
   else: false
 
-proc isBackward*(d: Direction): bool =
+proc isBackward*(d: Direction): bool {.inline.} =
   ## True for right to left and bottom to top.
   not d.isForward()
 

@@ -66,7 +66,7 @@ const
   ArabicStretchRepeating* = 9u8
     ## stch repeating tile.
 
-proc isStchAction*(a: uint8): bool =
+proc isStchAction*(a: uint8): bool {.inline.} =
   ## True for stch stretch tiles.
   a == ArabicStretchFixed or a == ArabicStretchRepeating
 
@@ -101,11 +101,11 @@ proc isWordCategory*(gc: GeneralCategory): bool =
     gc == GcOtherNumber or gc == GcCurrencySymbol or gc == GcModifierSymbol or
     gc == GcMathSymbol or gc == GcOtherSymbol
 
-proc arabicAction*(g: GlyphInfo): uint8 =
+proc arabicAction*(g: GlyphInfo): uint8 {.inline.} =
   ## Reads the Arabic joining action.
   g.otShaperAuxiliary()
 
-proc setArabicAction*(g: var GlyphInfo, v: uint8) =
+proc setArabicAction*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the Arabic joining action.
   g.setOtShaperAuxiliary(v)
 
@@ -545,7 +545,7 @@ proc stchAdd(a, b: int32): int32 =
   else:
     int32(s)
 
-proc stchSub(a, b: int32): int32 =
+proc stchSub(a, b: int32): int32 {.inline.} =
   ## Saturating subtraction for stretch widths.
   stchAdd(a, -b)
 

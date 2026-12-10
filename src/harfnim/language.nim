@@ -22,12 +22,12 @@ proc parseLanguage*(s: string): Language =
     raise newException(ValueError, "invalid language")
   lang
 
-proc asStr*(l: Language): string =
+proc asStr*(l: Language): string {.inline.} =
   ## Returns the normalized tag text.
   l.tag
-proc `$`*(l: Language): string =
+proc `$`*(l: Language): string {.inline.} =
   ## Renders the normalized tag text.
   l.tag
-proc `==`*(a, b: Language): bool =
+proc `==`*(a, b: Language): bool {.inline.} =
   ## True when both languages hold the same tag.
   a.tag == b.tag

@@ -1,14 +1,22 @@
 import std/options
 
+import ../buildmode
 import ../buffer
 import ../feature
 import ../scale
 import ../tag
 import ../varstore
 import ./apply
-import ./maskbits
+import ./featuremap
 
-export apply
+export apply, featuremap
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 proc findScript*(gsub: GsubData, scriptTag: Tag): Option[int] =
   ## Finds the script record, falling back to DFLT.
@@ -53,6 +61,12 @@ proc gposLangSys*(gpos: GposData, scriptTag, langTag: Tag): Option[LangSys] =
   if si.isNone:
     return none(LangSys)
   resolveLangSys(gpos.scripts[si.get].script, langTag)
+
+proc layoutFeatures*(gsub: GsubData, scriptTag, langTag: Tag): LayoutFeatures {.inline.} =
+  collectFeatures(gsub, gsubLangSys(gsub, scriptTag, langTag))
+
+proc layoutFeatures*(gpos: GposData, scriptTag, langTag: Tag): LayoutFeatures {.inline.} =
+  collectFeatures(gpos, gposLangSys(gpos, scriptTag, langTag))
 
 proc gsubLookupsForLang*(gsub: GsubData, lang: LangSys,
     tagU32: uint32): seq[uint16] =
@@ -120,30 +134,50 @@ proc gsubFeaturesFor*(gsub: GsubData, scriptTag, langTag: Tag): seq[
     if int(fi) < gsub.features.len:
       result.add(gsub.features[int(fi)])
 
+proc applySubstLookups*(buf: var Buffer, gsub: GsubData, group: LookupGroup,
+    mask: uint32, perSyllable: bool, glyphs: var GlyphDigest) =
+  if buf.isEmpty() or mask == 0: return
+  for indices in group.lookupLists:
+    for id in indices:
+      buf.applySubstLookup(gsub, id, mask, perSyllable, glyphs)
+
+proc applySubstLookups*(buf: var Buffer, gsub: GsubData, group: LookupGroup,
+    mask: uint32, perSyllable = false) =
+  if buf.isEmpty() or mask == 0: return
+  var glyphs = buf.glyphDigest()
+  buf.applySubstLookups(gsub, group, mask, perSyllable, glyphs)
+
+func isGlobal(step: FeatureStep): bool {.inline.} =
+  step.first == GlobalStart and step.past == GlobalEnd
+
+proc setGlobalMasks(buf: var Buffer, steps: openArray[FeatureStep]) =
+  # Steps own disjoint mask bits, and glyphs created by a lookup inherit
+  # their source glyph's mask, so global features can be tagged in one
+  # pass before any lookup runs.
+  var mask, value = 0u32
+  for step in steps:
+    if step.isGlobal:
+      mask = mask or step.mask
+      value = value or (step.value and step.mask)
+  buf.setMasks(value, mask, GlobalStart, GlobalEnd)
+
+proc applyGsubFeatures*(buf: var Buffer, gsub: GsubData,
+    features: LayoutFeatures, steps: openArray[FeatureStep]) =
+  if steps.len == 0: return
+  var glyphs = buf.glyphDigest()
+  buf.setGlobalMasks(steps)
+  for step in steps:
+    if not step.isGlobal:
+      buf.setMasks(step.value, step.mask, step.first, step.past)
+    buf.applySubstLookups(gsub, features.lookupGroup(step), step.mask, false,
+      glyphs)
+
 proc applyGsubFeatures*(buf: var Buffer, gsub: GsubData, scriptTag,
     langTag: Tag, features: openArray[Feature]) =
   ## Applies requested GSUB features with fresh masks.
-  if features.len == 0:
-    return
-  let langOpt = gsubLangSys(gsub, scriptTag, langTag)
-  if langOpt.isNone:
-    return
-  let lang = langOpt.get
-  # Feature mask bits start above the glyph-flag bits, mirroring
-  # harfrust's bit allocation: valued features occupy as many bits as
-  # needed to hold their value so lookups can read it back.
-  var nextBit = 8u32
-  for f in features:
-    if f.value == 0u32:
-      continue
-    let (mask, valueBits) = allocMaskBit(nextBit, f.value)
-    if mask == 0u32:
-      break
-    let lookups = gsubLookupsForLang(gsub, lang, f.tag.toU32())
-    if lookups.len == 0:
-      continue
-    buf.setMasks(valueBits, mask, f.start, f.stop)
-    applySubstLookups(buf, gsub, lookups, mask)
+  if features.len == 0: return
+  let resolved = gsub.layoutFeatures(scriptTag, langTag)
+  buf.applyGsubFeatures(gsub, resolved, resolved.featureSteps(features))
 
 proc gposFeaturesFor*(gpos: GposData, scriptTag, langTag: Tag): seq[
     tuple[tag: uint32, lookups: seq[uint16]]] =
@@ -164,28 +198,28 @@ proc gposFeaturesFor*(gpos: GposData, scriptTag, langTag: Tag): seq[
     if int(fi) < gpos.features.len:
       result.add(gpos.features[int(fi)])
 
+proc applyGposFeatures*(buf: var Buffer, gpos: GposData,
+    features: LayoutFeatures, steps: openArray[FeatureStep], scale: Scale,
+    store: VarStore, coords: seq[float32]) =
+  if steps.len == 0: return
+  let glyphs = buf.positionGlyphs()
+  buf.setGlobalMasks(steps)
+  for step in steps:
+    if not step.isGlobal:
+      buf.setMasks(step.value, step.mask, step.first, step.past)
+    for indices in features.lookupGroup(step).lookupLists:
+      buf.applyPosLookups(gpos, indices, step.mask, scale, glyphs, store, coords)
+
 proc applyGposFeatures*(buf: var Buffer, gpos: GposData, scriptTag,
     langTag: Tag, features: openArray[Feature], scale: Scale,
-    store: VarStore = VarStore(),
-    coords: seq[float32] = @[]) =
+    store: VarStore = VarStore(), coords: seq[float32] = @[]) =
   ## Applies requested GPOS features with fresh masks.
-  if features.len == 0:
-    return
-  let langOpt = gposLangSys(gpos, scriptTag, langTag)
-  if langOpt.isNone:
-    return
-  let lang = langOpt.get
-  if not buf.havePositions:
+  if features.len == 0: return
+  let resolved = gpos.layoutFeatures(scriptTag, langTag)
+  if resolved != nil and not buf.havePositions:
     buf.clearPositions()
-  var nextBit = 8u32
-  for f in features:
-    if f.value == 0u32:
-      continue
-    let (mask, valueBits) = allocMaskBit(nextBit, f.value)
-    if mask == 0u32:
-      break
-    let lookups = gposLookupsForLang(gpos, lang, f.tag.toU32())
-    if lookups.len == 0:
-      continue
-    buf.setMasks(valueBits, mask, f.start, f.stop)
-    applyPosLookups(buf, gpos, lookups, mask, scale, store, coords)
+  buf.applyGposFeatures(gpos, resolved, resolved.featureSteps(features), scale,
+    store, coords)
+
+when uncheckedShaping:
+  {.pop.}

@@ -44,7 +44,7 @@ type
     downgradeCff2*: bool
     ## Reject CFF2 input with a clear error.
 
-proc defaultSubsetOpts*(): SubsetOpts =
+proc defaultSubsetOpts*(): SubsetOpts {.inline.} =
   ## Returns default subset options.
   SubsetOpts(downgradeCff2: true)
 
@@ -52,21 +52,21 @@ proc defaultSubsetOpts*(): SubsetOpts =
 # sfnt read/write helpers
 # ---------------------------------------------------------------------------
 
-proc u16At(b: openArray[uint8], off: int): uint16 =
+proc u16At(b: openArray[uint8], off: int): uint16 {.inline.} =
   # Reads an unchecked big endian uint16.
   (uint16(b[off]) shl 8) or uint16(b[off + 1])
 
-proc u32At(b: openArray[uint8], off: int): uint32 =
+proc u32At(b: openArray[uint8], off: int): uint32 {.inline.} =
   # Reads an unchecked big endian uint32.
   (uint32(b[off]) shl 24) or (uint32(b[off + 1]) shl 16) or
     (uint32(b[off + 2]) shl 8) or uint32(b[off + 3])
 
-proc putU16(d: var seq[uint8], v: uint16) =
+proc putU16(d: var seq[uint8], v: uint16) {.inline.} =
   # Appends a big endian uint16.
   d.add(uint8(v shr 8))
   d.add(uint8(v))
 
-proc putI16(d: var seq[uint8], v: int16) =
+proc putI16(d: var seq[uint8], v: int16) {.inline.} =
   # Appends a big endian int16.
   putU16(d, cast[uint16](v))
 
@@ -704,7 +704,7 @@ proc cffGidToSid(bytes: seq[uint8], f: CffFont): seq[int] =
     for i in 1 ..< f.nGlyphs:
       result[i] = i
 
-proc cffFdFor(f: CffFont, gid: int): int =
+proc cffFdFor(f: CffFont, gid: int): int {.inline.} =
   # Selects the font dictionary index, defaulting to zero.
   let (ok, fd) = fdFor(f, gid)
   if ok: fd else: 0

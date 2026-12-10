@@ -1,4 +1,12 @@
 import std/math
+import ./buildmode
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 type
   GlyphExtents* = object
@@ -23,12 +31,14 @@ type
     yMultF: float32
     # Float vertical multiplier.
 
-proc defaultScale*(): Scale =
+proc defaultScale*(): Scale {.inline.} =
   ## Returns the identity scale.
   Scale(xMult: 1i64 shl 16, yMult: 1i64 shl 16, xMultF: 1.0f32, yMultF: 1.0f32)
 
 proc multFromScale(scale, upem: int32): int64 =
   # Converts a point size into a 16.16 fixed point multiplier.
+  if upem <= 0i32:
+    return 1i64 shl 16
   if scale < 0i32:
     -(((-int64(scale)) shl 16) div int64(upem))
   else:
@@ -36,6 +46,9 @@ proc multFromScale(scale, upem: int32): int64 =
 
 proc newScale*(xScale, yScale: int32, upem: int32): Scale =
   ## Builds separate horizontal and vertical scales.
+  if upem <= 0i32:
+    # Malformed head table: fall back to font units.
+    return defaultScale()
   Scale(
     xMult: multFromScale(xScale, upem),
     yMult: multFromScale(yScale, upem),
@@ -55,38 +68,38 @@ proc identityScale*(upem: int32): Scale =
       yMultF: 1.0f32,
     )
 
-proc scaleByMult(value: int32, mult: int64): int32 =
+proc scaleByMult(value: int32, mult: int64): int32 {.inline.} =
   # Applies a 16.16 fixed point multiplier with rounding.
   int32((int64(value) * mult + 32768i64) shr 16)
 
-proc scaleX*(s: Scale, x: int32): int32 =
+proc scaleX*(s: Scale, x: int32): int32 {.inline.} =
   ## Scales a horizontal font unit value.
   scaleByMult(x, s.xMult)
 
-proc scaleY*(s: Scale, y: int32): int32 =
+proc scaleY*(s: Scale, y: int32): int32 {.inline.} =
   ## Scales a vertical font unit value.
   scaleByMult(y, s.yMult)
 
-proc scaleXF*(s: Scale, x: float32): int32 =
+proc scaleXF*(s: Scale, x: float32): int32 {.inline.} =
   ## Scales a horizontal float value with rounding.
   round(float64(x * s.xMultF)).int32
 
-proc scaleYF*(s: Scale, y: float32): int32 =
+proc scaleYF*(s: Scale, y: float32): int32 {.inline.} =
   ## Scales a vertical float value with rounding.
   round(float64(y * s.yMultF)).int32
 
-proc clampAdvance(advance: int32, multF: float32): int32 =
+proc clampAdvance(advance: int32, multF: float32): int32 {.inline.} =
   # Keeps advances from going negative against the scale direction.
   if multF < 0.0f32:
     min(advance, 0i32)
   else:
     max(advance, 0i32)
 
-proc clampXAdvance*(s: Scale, advance: int32): int32 =
+proc clampXAdvance*(s: Scale, advance: int32): int32 {.inline.} =
   ## Clamps a horizontal advance to the scale direction.
   clampAdvance(advance, s.xMultF)
 
-proc clampYAdvance*(s: Scale, advance: int32): int32 =
+proc clampYAdvance*(s: Scale, advance: int32): int32 {.inline.} =
   ## Clamps a vertical advance to the scale direction.
   clampAdvance(advance, s.yMultF)
 
@@ -106,3 +119,6 @@ proc scaleExtents*(s: Scale, e: GlyphExtents): GlyphExtents =
     width: int32(rx2 - rx1),
     height: int32(ry2 - ry1),
   )
+
+when uncheckedShaping:
+  {.pop.}

@@ -66,9 +66,55 @@ Recent numbers on this machine: about 24 to 25M coverage lookups per
 second, about 14 to 15k ASCII shapes per second, header only GSUB parse
 44us for 200 lookups versus 494us to touch all of them.
 
+## Cached article benchmark
+
+`tools/bench_article.nim` compares HarfNim with the HarfBuzz shared library
+using an original article bundled with the benchmark. Both engines shape
+the same UTF-8 paragraphs with the same font. The build needs Nim and the
+usual C toolchain. Running the benchmark requires HarfBuzz.
+
+```sh
+nim c -d:release --mm:arc --path:src --out:/tmp/bench-article tools/bench_article.nim
+/tmp/bench-article /path/to/Font.ttf
+```
+
+If the library is outside the system's search path, pass its full path when
+building. For example, with Homebrew on macOS:
+
+```sh
+nim c -d:release --mm:arc --path:src --out:/tmp/bench-article \
+  "-d:HarfBuzzLib=$(brew --prefix harfbuzz)/lib/libharfbuzz.dylib" tools/bench_article.nim
+```
+
+`-d:release` builds the shaping code without runtime checks. Add
+`-d:harfnimChecked` to measure it with them, and `--panics:on` for
+applications that treat defects as fatal. See [Performance](performance.md) for what each
+mode turns off. `-d:danger` also drops the checks in the font parsers,
+so it is only a reference point.
+
+Use `--article:/path/to/article.txt` to shape a saved UTF-8 article. Put one
+paragraph on each line and leave blank lines between paragraphs if desired.
+The benchmark uses English language settings and the first face in the
+font file. The default is ten measured runs per engine. Set `--runs:N` to
+change that count.
+
+Each run creates a fresh font from the same in-memory bytes. The first
+article pass includes buffer creation and any work the engine defers until
+shaping. The warm pass reuses that font and buffer. The benchmark discards
+three warm-up runs per engine, alternates engine order, and reports the
+median and range in milliseconds. Use the same article, font file, build
+flags, and HarfBuzz version when comparing revisions.
+
+The glyph totals help spot workload differences. This measures font
+initialization and shaping. It complements the conformance suite's
+glyph-by-glyph comparisons.
+
 ## Tests
 
-`clue test` runs all suites (18 suites, all green):
+`clue test` runs all suites (18 suites, all green). Release builds drop
+the checks and `assert`s in shaping code, so run the suites in debug as
+well as `-d:release` (and under AddressSanitizer when changing index
+logic):
 
 * `test_buffer`, `test_unicode`, `test_normalize`, `test_font`.
 * `test_ot_gsub`, `test_ot_gpos`, `test_ot_kern`, `test_ot_wide`.

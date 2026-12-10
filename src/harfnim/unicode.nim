@@ -1,11 +1,19 @@
 import std/options
 
+import ./buildmode
 import ./script
 import ./ucd_table
 import ./emoji_table
 import ./bidi_table
 
 export bidi_table
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 type
   Codepoint* = uint32
@@ -101,28 +109,28 @@ const
   GcSpaceSeparator* = GeneralCategory(29)
     ## Space Separator category.
 
-proc `==`*(a, b: GeneralCategory): bool =
+proc `==`*(a, b: GeneralCategory): bool {.inline.} =
   ## True when both categories match.
   uint8(a) == uint8(b)
 
-proc isMark*(g: GeneralCategory): bool =
+proc isMark*(g: GeneralCategory): bool {.inline.} =
   ## True for spacing, enclosing, and nonspacing marks.
   g == GcSpacingMark or g == GcEnclosingMark or g == GcNonSpacingMark
 
-proc isLetter*(g: GeneralCategory): bool =
+proc isLetter*(g: GeneralCategory): bool {.inline.} =
   ## True for lowercase, modifier, other, titlecase, and uppercase letters.
   g == GcLowercaseLetter or g == GcModifierLetter or g == GcOtherLetter or
     g == GcTitlecaseLetter or g == GcUppercaseLetter
 
-proc gcFlag*(g: GeneralCategory): uint32 =
+proc gcFlag*(g: GeneralCategory): uint32 {.inline.} =
   ## Single bit mask for the category.
   1u32 shl uint8(g)
 
-proc gcFlagUnsafe*(g: GeneralCategory): uint32 =
+proc gcFlagUnsafe*(g: GeneralCategory): uint32 {.inline.} =
   ## Bit mask, or zero when the category value exceeds 31.
   if uint8(g) < 32u8: 1u32 shl uint8(g) else: 0u32
 
-proc inRangeInclusive*(g, first, last: GeneralCategory): bool =
+proc inRangeInclusive*(g, first, last: GeneralCategory): bool {.inline.} =
   ## True when the category falls in the inclusive range.
   let rangeMask = (1u32 shl (uint8(last) + 1u8)) - (1u32 shl uint8(first))
   (g.gcFlagUnsafe() and rangeMask) != 0
@@ -251,8 +259,8 @@ const modifiedCombiningClassTable*: array[256, uint8] = [
 # Raw packtab lookups (direct ports of the generated Rust functions)
 # --------------------------------------------------------------------------
 
-proc ucdGc*(u: uint32): uint8 =
-  ## Packed general category lookup; unassigned past the table end.
+proc ucdGcPacked(u: uint32): uint8 =
+  # Four-level packed general category lookup.
   if u >= 1114110u32:
     return 2u8
   let uu = int(u)
@@ -260,6 +268,17 @@ proc ucdGc*(u: uint32): uint8 =
   let b = ucdU16[(int(a) shl 5) + ((((uu shr 1) shr 3)) and 31)]
   let c = ucdU8[2176 + int(b) + ((uu shr 1) and 7)]
   ucdU8[7944 + (int(c) shl 1) + (uu and 1)]
+
+const ucdGcLatin1 = block:
+  # Computed at compile time: Latin-1 text skips the packed table walk.
+  var t: array[256, uint8]
+  for u in 0 .. 255:
+    t[u] = ucdGcPacked(uint32(u))
+  t
+
+proc ucdGc*(u: uint32): uint8 {.inline.} =
+  ## Packed general category lookup; unassigned past the table end.
+  if u < 256u32: ucdGcLatin1[u] else: ucdGcPacked(u)
 
 proc ucdCcc*(u: uint32): uint8 =
   ## Packed canonical combining class lookup; zero past the table end.
@@ -271,7 +290,7 @@ proc ucdCcc*(u: uint32): uint8 =
   let c = ucdU8[9308 + (int(b) shl 3) + ((uu shr 2) and 7)]
   ucdU8[10432 + (int(c) shl 2) + (uu and 3)]
 
-proc ucdB4(a: openArray[uint8], i: int): uint8 =
+proc ucdB4(a: openArray[uint8], i: int): uint8 {.inline.} =
   # Reads one packed nibble.
   (a[i shr 1] shr ((i and 1) shl 2)) and 15u8
 
@@ -305,11 +324,11 @@ proc ucdDm*(u: uint32): uint16 =
   let b = ucdU8[19095 + (int(a) shl 5) + ((uu shr 4) and 31)]
   ucdU16[7816 + (int(b) shl 4) + (uu and 15)]
 
-proc emojiB4(a: openArray[uint8], i: int): uint8 =
+proc emojiB4(a: openArray[uint8], i: int): uint8 {.inline.} =
   # Reads one packed nibble.
   (a[i shr 1] shr ((i and 1) shl 2)) and 15u8
 
-proc emojiB1(a: openArray[uint8], base, i: int): uint8 =
+proc emojiB1(a: openArray[uint8], base, i: int): uint8 {.inline.} =
   # Reads one packed bit at a base offset.
   (a[base + (i shr 3)] shr (i and 7)) and 1u8
 
@@ -333,11 +352,11 @@ proc scriptFor*(cp: uint32): Script =
   else:
     ucdScMap[int(ucdSc(cp))]
 
-proc generalCategoryFor*(cp: uint32): GeneralCategory =
+proc generalCategoryFor*(cp: uint32): GeneralCategory {.inline.} =
   ## Looks up the general category.
   GeneralCategory(ucdGc(cp))
 
-proc combiningClassFor*(cp: uint32): uint8 =
+proc combiningClassFor*(cp: uint32): uint8 {.inline.} =
   ## Looks up the canonical combining class.
   ucdCcc(cp)
 
@@ -364,7 +383,7 @@ proc mirroringFor*(cp: uint32): Option[uint32] =
   else:
     some(uint32(int64(cp) + int64(delta)))
 
-proc isEmojiExtendedPictographic*(cp: uint32): bool =
+proc isEmojiExtendedPictographic*(cp: uint32): bool {.inline.} =
   ## True for extended pictographic codepoints.
   emojiIsExtendedPictographicU8(int(cp)) != 0u8
 
@@ -423,7 +442,7 @@ proc isDefaultIgnorable*(cp: uint32): bool =
     of 0x0Eu32: cp >= 0xE0000u32 and cp <= 0xE0FFFu32
     else: false
 
-proc isVariationSelector*(cp: uint32): bool =
+proc isVariationSelector*(cp: uint32): bool {.inline.} =
   ## True for variation selectors.
   (cp >= 0xFE00u32 and cp <= 0xFE0Fu32) or
     (cp >= 0xE0100u32 and cp <= 0xE01EFu32)
@@ -501,31 +520,31 @@ const
   HangulSCount = HangulLCount * HangulNCount
   # Total precomposed syllable count.
 
-proc encode3(x, y, z: uint32): uint64 =
+proc encode3(x, y, z: uint32): uint64 {.inline.} =
   # Packs three 21 bit values into one key.
   (uint64(x) shl 42) or (uint64(y) shl 21) or uint64(z)
 
-proc decode3_1(v: uint64): uint32 =
+proc decode3_1(v: uint64): uint32 {.inline.} =
   # Unpacks the first value.
   uint32(v shr 42)
-proc decode3_2(v: uint64): uint32 =
+proc decode3_2(v: uint64): uint32 {.inline.} =
   # Unpacks the second value.
   uint32((v shr 21) and 0x001FFFFFu64)
-proc decode3_3(v: uint64): uint32 =
+proc decode3_3(v: uint64): uint32 {.inline.} =
   # Unpacks the third value.
   uint32(v and 0x001FFFFFu64)
 
-proc encode3_11_7_14(x, y, z: uint32): uint32 =
+proc encode3_11_7_14(x, y, z: uint32): uint32 {.inline.} =
   # Packs 11, 7, and 14 bit values into one key.
   ((x and 0x07FFu32) shl 21) or ((y and 0x007Fu32) shl 14) or (z and 0x3FFFu32)
 
-proc decode3_11_7_14_1(v: uint32): uint32 =
+proc decode3_11_7_14_1(v: uint32): uint32 {.inline.} =
   # Unpacks the first value.
   v shr 21
-proc decode3_11_7_14_2(v: uint32): uint32 =
+proc decode3_11_7_14_2(v: uint32): uint32 {.inline.} =
   # Unpacks the second value with the 0x300 bias.
   ((v shr 14) and 0x007Fu32) or 0x0300u32
-proc decode3_11_7_14_3(v: uint32): uint32 =
+proc decode3_11_7_14_3(v: uint32): uint32 {.inline.} =
   # Unpacks the third value.
   v and 0x3FFFu32
 
@@ -628,7 +647,7 @@ proc decomposeImpl*(ab: uint32): Option[tuple[a, b: uint32]] =
   let v = ucdDm2U64Map[i]
   some((decode3_1(v), decode3_2(v)))
 
-proc compose*(a, b: uint32): Option[uint32] =
+proc compose*(a, b: uint32): Option[uint32] {.inline.} =
   ## Composes two codepoints, if a composition exists.
   composeImpl(a, b)
 
@@ -642,6 +661,9 @@ proc decompose*(cp: uint32): Option[Decomposed] =
   else:
     some(Decomposed(kind: dkPair, first: d.get.a, second: d.get.b))
 
-proc isMarkCodepoint*(cp: uint32): bool =
+proc isMarkCodepoint*(cp: uint32): bool {.inline.} =
   ## True when the codepoint has a mark general category.
   generalCategoryFor(cp).isMark()
+
+when uncheckedShaping:
+  {.pop.}

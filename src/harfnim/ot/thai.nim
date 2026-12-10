@@ -184,15 +184,15 @@ proc doPuaShaping(sf: ShaperFont, buf: var Buffer) =
       action, sf)
     inc i
 
-proc isSaraAm*(u: uint32): bool =
+proc isSaraAm*(u: uint32): bool {.inline.} =
   ## True for SARA AM across Thai and Lao blocks.
   (u and not 0x0080u32) == 0x0E33u32
 
-proc nikhahitFromSaraAm*(u: uint32): uint32 =
+proc nikhahitFromSaraAm*(u: uint32): uint32 {.inline.} =
   ## Splits the nikhahit half out of SARA AM.
   u - 0x0E33u32 + 0x0E4Du32
 
-proc saraAaFromSaraAm*(u: uint32): uint32 =
+proc saraAaFromSaraAm*(u: uint32): uint32 {.inline.} =
   ## Splits the sara aa half out of SARA AM.
   u - 1u32
 

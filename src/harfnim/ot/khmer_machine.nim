@@ -22,7 +22,7 @@ type
     ## first look-ahead past `KhmerMaxSyllableLookahead`.
     seen*: seq[(uint32, uint32)]
 
-proc newSyllableLookaheadMemo*(): SyllableLookaheadMemo =
+proc newSyllableLookaheadMemo*(): SyllableLookaheadMemo {.inline.} =
   ## Builds an empty memo; the backing store is allocated on first use.
   SyllableLookaheadMemo(seen: @[])
 

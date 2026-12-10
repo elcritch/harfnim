@@ -237,7 +237,7 @@ proc extensionBytes(extType: uint16, inner: seq[uint8]): seq[uint8] =
     result.add(b)
 
 proc buildGposOneLookup(feature: string, lookupType: uint16,
-    sub: seq[uint8]): seq[uint8] =
+    subtables: openArray[seq[uint8]], flags: uint16 = 0): seq[uint8] =
   result = @[]
   result.putU32(0x00010000u32)
   result.putU16(10u16)
@@ -261,11 +261,18 @@ proc buildGposOneLookup(feature: string, lookupType: uint16,
   result.putU16(1u16)
   result.putU16(4u16)
   result.putU16(lookupType)
-  result.putU16(0u16)
-  result.putU16(1u16)
-  result.putU16(8u16)
-  for b in sub:
-    result.add(b)
+  result.putU16(flags)
+  result.putU16(uint16(subtables.len))
+  var offset = 6 + 2 * subtables.len
+  for sub in subtables:
+    result.putU16(uint16(offset))
+    offset += sub.len
+  for sub in subtables:
+    result.add(sub)
+
+proc buildGposOneLookup(feature: string, lookupType: uint16,
+    sub: seq[uint8]): seq[uint8] =
+  buildGposOneLookup(feature, lookupType, [sub])
 
 proc shapeWithGpos(fontBytes: seq[uint8], text: string,
     feats: seq[Feature]): seq[tuple[gid: uint32, xAdv, xOff, yAdv,
@@ -341,6 +348,28 @@ test "pairpos format2 class kerns":
   check shapeWithGpos(buildFontTables(gpos), "BA",
     @[globalFeature(tagFromStr("kern"), 1)]) ==
     @[(2u32, 600i32, 0i32, 0i32, 0i32), (1u32, 600i32, 0i32, 0i32, 0i32)]
+
+test "pair subtables fall through in order and share the eligible second glyph":
+  let miss = buildPairPos1(1, ValueXAdvance, 0, @[@[(3'u16, @[-30'i16], newSeq[int16]())]])
+  let hit = buildPairPos1(1, ValueXAdvance, 0, @[@[(2'u16, @[-20'i16], newSeq[int16]())]])
+  let later = buildPairPos1(1, ValueXAdvance, 0, @[@[(2'u16, @[-40'i16], newSeq[int16]())]])
+  let raw = buildGposOneLookup("kern", GposPairPos, [miss, hit, later], LookupIgnoreMarks)
+  let gpos = parseGpos(parseFont(buildFontTables(raw))).get
+  let scale = newScale(1000, 1000, 1000)
+  for secondEnabled in [false, true]:
+    var buf = newBuffer()
+    buf.direction = dirLeftToRight
+    buf.push(1, 0)
+    buf.push(50, 1)
+    buf.push(2, 2)
+    buf.clearPositions()
+    buf.info[1].setGlyphProps(GlyphPropMark)
+    buf.info[0].mask = 0x100
+    buf.info[2].mask = if secondEnabled: 0x100 else: 0
+    buf.applyPosLookups(gpos, [0'u16], 0x100, scale)
+    check buf.pos[0].xAdvance == (if secondEnabled: -20 else: 0)
+    check buf.info[2].unsafeToBreak == secondEnabled
+    check buf.idx == buf.len
 
 proc buildGposTwoLookups(feature: string, lookupType0: uint16,
     sub0: seq[uint8], lookupType1: uint16, sub1: seq[uint8]): seq[uint8] =
@@ -869,6 +898,21 @@ test "gpos singlepos varidx advances with coordinate":
     @[(1u32, 650i32, 0i32)]
   check shapeGposVar(fontBytes, "A", kern, @[0.5f32]) ==
     @[(1u32, 635i32, 0i32)]
+
+test "a compiled positioning plan uses the active variation and scale":
+  let sub = buildSinglePos1Var(1, 20, 0, 0)
+  var sf = newShaperFont(parseFont(varFont(sub, buildGdef(buildVarStore1(30)))))
+  var b = newBuffer()
+  b.pushStr("A")
+  let plan = sf.shapePlan(b, [globalFeature(tagFromStr("kern"))])
+  sf.shapeWithPlan(b, plan)
+  check b.pos[0].xAdvance == 620
+  sf.setVariations([(tagFromStr("wght").toU32(), 900'f32)])
+  sf.setScale(2000)
+  b.reset()
+  b.pushStr("A")
+  sf.shapeWithPlan(b, plan)
+  check b.pos[0].xAdvance == 1300
 
 test "gpos pairpos varidx kerns with coordinate":
   let sub = buildPairPos1Var(1u16, -80i16, 0u16, 0u16)

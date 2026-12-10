@@ -8,7 +8,7 @@ import ./language_data
 
 type LanguageTags* = array[3, Tag]
 
-func languageTags(first: string, second = ""): LanguageTags =
+func languageTags(first: string, second = ""): LanguageTags {.inline.} =
   result[0] = tagFromStr(first)
   if second.len != 0:
     result[1] = tagFromStr(second)

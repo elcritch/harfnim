@@ -2,6 +2,13 @@ import std/strutils
 import ./tag
 
 type
+  DefaultFeature* = enum
+    ## Built-in features in their default shaping order.
+    dfAbvm = "abvm", dfBlwm = "blwm", dfCalt = "calt", dfCcmp = "ccmp",
+    dfClig = "clig", dfCurs = "curs", dfDist = "dist", dfKern = "kern",
+    dfLiga = "liga", dfLocl = "locl", dfMark = "mark", dfMkmk = "mkmk",
+    dfRlig = "rlig", dfRclt = "rclt"
+
   Feature* = object
     ## OpenType feature request over a cluster range.
     tag*: Tag
@@ -14,41 +21,40 @@ type
     ## One past the last cluster the feature applies to.
 
 const
+  DefaultFeatureTags* = block:
+    var tags: array[DefaultFeature, Tag]
+    for f in DefaultFeature: tags[f] = tagFromStr($f)
+    tags
   GlobalStart* = 0u32
     ## Cluster range start covering the whole buffer.
   GlobalEnd* = high(uint32)
     ## Cluster range end covering the whole buffer.
 
-proc newFeature*(t: Tag, value: uint32, first, last: uint32): Feature =
+proc newFeature*(t: Tag, value: uint32, first, last: uint32): Feature {.inline.} =
   ## Builds a feature for the given cluster range.
   Feature(tag: t, value: value, start: first, stop: last)
 
-proc globalFeature*(t: Tag, value: uint32 = 1): Feature =
+proc globalFeature*(t: Tag, value: uint32 = 1): Feature {.inline.} =
   ## Builds a feature covering the whole buffer.
   Feature(tag: t, value: value, start: GlobalStart, stop: GlobalEnd)
 
 proc withDefaultFeatures*(features: openArray[Feature]): seq[Feature] =
   ## Adds the standard shaping defaults for tags absent from `features`.
   ## Explicit settings, including disables, take precedence over defaults.
-  const defaults = [
-    "abvm", "blwm", "calt", "ccmp", "clig", "curs", "dist", "kern", "liga",
-    "locl", "mark", "mkmk", "rlig", "rclt",
-  ]
-  result = newSeqOfCap[Feature](features.len + defaults.len)
+  result = newSeqOfCap[Feature](features.len + DefaultFeatureTags.len)
   var mentioned = newSeqOfCap[Tag](features.len)
   for feature in features:
     result.add feature
     mentioned.add feature.tag
-  for name in defaults:
-    let tag = tagFromStr(name)
+  for tag in DefaultFeatureTags:
     if tag notin mentioned:
       result.add globalFeature(tag)
 
-proc isGlobal*(f: Feature): bool =
+proc isGlobal*(f: Feature): bool {.inline.} =
   ## True when the feature covers the whole buffer.
   f.start == GlobalStart and f.stop == GlobalEnd
 
-proc `==`*(a, b: Feature): bool =
+proc `==`*(a, b: Feature): bool {.inline.} =
   ## True when tag, value, and range all match.
   a.tag == b.tag and a.value == b.value and a.start == b.start and a.stop == b.stop
 
@@ -61,10 +67,10 @@ type Parser = object
   pos: int
   # Byte offset of the cursor.
 
-proc atEnd(p: Parser): bool =
+proc atEnd(p: Parser): bool {.inline.} =
   # True when the cursor reached the input end.
   p.pos >= p.s.len
-proc curr(p: Parser): char =
+proc curr(p: Parser): char {.inline.} =
   # Returns the character under the cursor.
   p.s[p.pos]
 

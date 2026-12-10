@@ -35,7 +35,7 @@ type
     failed: bool
     ## True once a read overruns.
 
-proc reader(bytes: openArray[uint8], off, len: int): Reader =
+proc reader(bytes: openArray[uint8], off, len: int): Reader {.inline.} =
   # Opens a bounded byte reader.
   Reader(data: cast[ptr UncheckedArray[uint8]](unsafeAddr bytes[0]),
     pos: off, limit: off + len)
@@ -57,15 +57,15 @@ proc rdU16(r: var Reader): uint16 =
   else:
     (hi shl 8) or lo
 
-proc rdI16(r: var Reader): int16 =
+proc rdI16(r: var Reader): int16 {.inline.} =
   # Reads a big endian int16.
   cast[int16](r.rdU16())
 
-proc f2dot14(v: int16): float64 =
+proc f2dot14(v: int16): float64 {.inline.} =
   # Converts 2.14 fixed point to float.
   float64(v) / 16384.0
 
-proc mid(a, b: int32): int32 =
+proc mid(a, b: int32): int32 {.inline.} =
   # Midpoints two coordinates for implied on-curve points.
   (a + b) div 2
 
@@ -204,7 +204,7 @@ proc decodeSimple(r: var Reader, numContours: int): Option[seq[TTContour]] =
     start = e + 1
   some(cs)
 
-proc xformPt(x, y: int32, a, b, c, d, e, f: float64): tuple[x, y: int32] =
+proc xformPt(x, y: int32, a, b, c, d, e, f: float64): tuple[x, y: int32] {.inline.} =
   # Transforms a point through a 2x2 matrix plus offset.
   (draw.roundHalfAway(float64(x) * a + float64(y) * b + e),
     draw.roundHalfAway(float64(x) * c + float64(y) * d + f))

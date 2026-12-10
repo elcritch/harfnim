@@ -30,43 +30,43 @@ const
   NCount = VCount * TCount
   SBase = 0xAC00u32
 
-proc isCombiningL*(u: uint32): bool =
+proc isCombiningL*(u: uint32): bool {.inline.} =
   ## True for combining LV lead jamo.
   u >= LBase and u < LBase + LCount
 
-proc isCombiningV*(u: uint32): bool =
+proc isCombiningV*(u: uint32): bool {.inline.} =
   ## True for combining vowel jamo.
   u >= VBase and u < VBase + VCount
 
-proc isCombiningT*(u: uint32): bool =
+proc isCombiningT*(u: uint32): bool {.inline.} =
   ## True for combining trailing jamo.
   u >= TBase + 1u32 and u < TBase + TCount
 
-proc isCombinedS*(u: uint32): bool =
+proc isCombinedS*(u: uint32): bool {.inline.} =
   ## True for precomposed syllables without trailing jamo.
   u >= SBase and u < SBase + LCount * NCount
 
-proc isL*(u: uint32): bool =
+proc isL*(u: uint32): bool {.inline.} =
   ## True for lead jamo including extensions.
   (u >= 0x1100u32 and u <= 0x115Fu32) or (u >= 0xA960u32 and u <= 0xA97Cu32)
 
-proc isV*(u: uint32): bool =
+proc isV*(u: uint32): bool {.inline.} =
   ## True for vowel jamo including extensions.
   (u >= 0x1160u32 and u <= 0x11A7u32) or (u >= 0xD7B0u32 and u <= 0xD7C6u32)
 
-proc isT*(u: uint32): bool =
+proc isT*(u: uint32): bool {.inline.} =
   ## True for trailing jamo including extensions.
   (u >= 0x11A8u32 and u <= 0x11FFu32) or (u >= 0xD7CBu32 and u <= 0xD7FBu32)
 
-proc isHangulTone*(u: uint32): bool =
+proc isHangulTone*(u: uint32): bool {.inline.} =
   ## True for Hangul tone marks.
   u >= 0x302Eu32 and u <= 0x302Fu32
 
-proc hangulShapingFeature*(g: GlyphInfo): uint8 =
+proc hangulShapingFeature*(g: GlyphInfo): uint8 {.inline.} =
   ## Reads the Hangul shaping feature.
   g.otShaperAuxiliary()
 
-proc setHangulShapingFeature*(g: var GlyphInfo, v: uint8) =
+proc setHangulShapingFeature*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the Hangul shaping feature.
   g.setOtShaperAuxiliary(v)
 
@@ -81,7 +81,7 @@ proc unsafeToBreakEmitted*(buf: var Buffer, start: int) =
       if i >= 0:
         buf.info[i].mask = buf.info[i].mask or 0x03u32
 
-proc isZeroWidthChar(sf: ShaperFont, c: uint32): bool =
+proc isZeroWidthChar(sf: ShaperFont, c: uint32): bool {.inline.} =
   # True when the glyph has zero advance.
   sf.hAdvance(newGlyphId(c)) == 0i32
 
@@ -317,20 +317,17 @@ proc preprocessHangul*(buf: var Buffer, sf: ShaperFont) =
     buf.nextGlyph()
   discard buf.sync()
 
-proc applyHangulGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
-    langTag: Tag, userFeatures: openArray[Feature], hm: HangulMasks) =
+proc applyHangulGsub*(buf: var Buffer, gsub: GsubData, resolved: LayoutFeatures,
+    userFeatures: openArray[Feature], hm: HangulMasks) =
   ## Applies ljmo/vjmo/tjmo/calt with per-glyph masks, then user
   ## features with fresh bits above the Hangul allocation (mirroring
   ## the arabic applier; already-applied tags are skipped).
-  let langOpt = gsubLangSys(gsub, scriptTag, langTag)
-  template lookupsFor(tagStr: string): seq[uint16] =
-    if langOpt.isNone: @[]
-    else: gsubLookupsForLang(gsub, langOpt.get,
-      tagFromStr(tagStr).toU32())
+  template lookupsFor(tagStr: string): untyped =
+    resolved.lookupGroup(tagFromStr(tagStr).toU32())
   template applyMasked(tagStr: string, mask: uint32) =
     if mask != 0u32:
       let lks = lookupsFor(tagStr)
-      if lks.len > 0:
+      if not lks.isEmpty:
         buf.applySubstLookups(gsub, lks, mask)
   applyMasked("ljmo", hm.ljmoMask)
   applyMasked("vjmo", hm.vjmoMask)
@@ -351,10 +348,12 @@ proc applyHangulGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
     let (m, v) = allocHangulMaskBit(uBit, f.value)
     if m == 0u32:
       continue
-    let lks =
-      if langOpt.isNone: @[]
-      else: gsubLookupsForLang(gsub, langOpt.get, f.tag.toU32())
-    if lks.len == 0:
+    let lks = resolved.lookupGroup(f.tag.toU32())
+    if lks.isEmpty:
       continue
     buf.setMasks(v, m, f.start, f.stop)
     buf.applySubstLookups(gsub, lks, m)
+
+proc applyHangulGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
+    langTag: Tag, userFeatures: openArray[Feature], hm: HangulMasks) =
+  buf.applyHangulGsub(gsub, gsub.layoutFeatures(scriptTag, langTag), userFeatures, hm)

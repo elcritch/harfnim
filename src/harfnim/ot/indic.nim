@@ -165,32 +165,32 @@ proc indicConfigFor*(script: Option[Script]): IndicConfig =
         return c
   IndicConfigs[0]
 
-proc catFlag*(c: uint8): uint32 =
+proc catFlag*(c: uint8): uint32 {.inline.} =
   ## Single category bit, zero past 31.
   if c < 32u8: 1u32 shl c else: 0u32
 
-proc isOneOf*(g: GlyphInfo, flags: uint32): bool =
+proc isOneOf*(g: GlyphInfo, flags: uint32): bool {.inline.} =
   ## Category-flag test that ignores ligated glyphs (whose stored
   ## category is stale).
   if g.ligated():
     return false
   (catFlag(g.indicCategory()) and flags) != 0u32
 
-proc isJoiner*(g: GlyphInfo): bool =
+proc isJoiner*(g: GlyphInfo): bool {.inline.} =
   ## True for joiner glyphs, ignoring ligated ones.
   g.isOneOf(catFlag(OtZwj) or catFlag(OtZwnj))
 
-proc isConsonant*(g: GlyphInfo): bool =
+proc isConsonant*(g: GlyphInfo): bool {.inline.} =
   ## True for consonant glyphs, ignoring ligated ones.
   g.isOneOf(catFlag(OtC) or catFlag(OtCs) or catFlag(OtRa) or
     catFlag(OtCm) or catFlag(OtV) or catFlag(OtPlaceholder) or
     catFlag(OtDottedCircle))
 
-proc isHalant*(g: GlyphInfo): bool =
+proc isHalant*(g: GlyphInfo): bool {.inline.} =
   ## True for halant glyphs, ignoring ligated ones.
   g.isOneOf(catFlag(OtH))
 
-proc ligatedAndDidntMultiply*(g: GlyphInfo): bool =
+proc ligatedAndDidntMultiply*(g: GlyphInfo): bool {.inline.} =
   ## True for ligated glyphs that were not multiplied.
   g.ligated() and not g.multiplied()
 
@@ -219,15 +219,7 @@ type
     nextBit*: uint32
     ## Next free mask bit.
 
-proc lookupsForTag(gsub: GsubData, lang: LangSys,
-    tagStr: string): seq[uint16] =
-  gsubLookupsForLang(gsub, lang, tagFromStr(tagStr).toU32())
-
-proc lookupsForTagScript(gsub: GsubData, scriptTag, langTag: Tag,
-    tagStr: string): seq[uint16] =
-  gsubLookupsForTag(gsub, scriptTag, langTag, tagFromStr(tagStr).toU32())
-
-proc newIndicShapePlan*(gsub: GsubData, scriptTag, langTag: Tag,
+proc newIndicShapePlan*(gsub: GsubData, scriptTag: Tag, resolved: LayoutFeatures,
     script: Option[Script]): IndicShapePlan =
   ## Builds per-shape state: config, old-spec detection from the
   ## chosen GSUB script, would-substitute lookup lists, and mask bits
@@ -239,26 +231,13 @@ proc newIndicShapePlan*(gsub: GsubData, scriptTag, langTag: Tag,
     (chosen.isNone or (chosen.get.toU32() and 0xFFu32) != 0x32u32)
   result.zeroContext = result.isOldSpec and
     (script.isNone or script.get != Malayalam)
-  let langOpt = gsubLangSys(gsub, scriptTag, langTag)
-  if langOpt.isNone:
-    var nextBit0 = 8u32
-    for i in 0 ..< 17:
-      if IndicGlobalFeature[i]:
-        result.maskArray[i] = 0u32
-      else:
-        let (m, _) = allocMaskBit(nextBit0, 1u32)
-        result.maskArray[i] = m
-    result.nextBit = nextBit0
-    return
-  let lang = langOpt.get
   for i in 0 ..< 17:
-    result.lookups[i] = lookupsForTag(gsub, lang,
-      IndicFeatureTags[i])
-  result.wouldBlwf = lookupsForTag(gsub, lang, "blwf")
-  result.wouldVatu = lookupsForTag(gsub, lang, "vatu")
-  result.wouldPstf = lookupsForTag(gsub, lang, "pstf")
-  result.wouldPref = lookupsForTag(gsub, lang, "pref")
-  result.wouldRphf = lookupsForTag(gsub, lang, "rphf")
+    result.lookups[i] = resolved.lookupGroup(tagFromStr(IndicFeatureTags[i]).toU32()).lookupIndices()
+  result.wouldBlwf = resolved.lookupGroup(tagFromStr("blwf").toU32()).lookupIndices()
+  result.wouldVatu = resolved.lookupGroup(tagFromStr("vatu").toU32()).lookupIndices()
+  result.wouldPstf = resolved.lookupGroup(tagFromStr("pstf").toU32()).lookupIndices()
+  result.wouldPref = resolved.lookupGroup(tagFromStr("pref").toU32()).lookupIndices()
+  result.wouldRphf = resolved.lookupGroup(tagFromStr("rphf").toU32()).lookupIndices()
   var nextBit = 8u32
   for i in 0 ..< 17:
     if IndicGlobalFeature[i]:
@@ -268,7 +247,11 @@ proc newIndicShapePlan*(gsub: GsubData, scriptTag, langTag: Tag,
       result.maskArray[i] = m
   result.nextBit = nextBit
 
-proc classIs(cd: ClassDef, gid: uint32, cls: uint32): bool =
+proc newIndicShapePlan*(gsub: GsubData, scriptTag, langTag: Tag,
+    script: Option[Script]): IndicShapePlan =
+  newIndicShapePlan(gsub, scriptTag, gsub.layoutFeatures(scriptTag, langTag), script)
+
+proc classIs(cd: ClassDef, gid: uint32, cls: uint32): bool {.inline.} =
   # True when the glyph holds the class.
   cd.classOf(gid) == cls
 
@@ -523,7 +506,7 @@ proc rotateInfoLeftByOne(buf: var Buffer, first, last: int): bool =
   buf.info[last] = tmp
   true
 
-proc infoInRange(buf: Buffer, i: int): bool =
+proc infoInRange(buf: Buffer, i: int): bool {.inline.} =
   # True when the index is a live glyph position.
   i >= 0 and i < buf.len and i < buf.info.len
 
@@ -1034,15 +1017,15 @@ proc applyIndicFeature(buf: var Buffer, gsub: GsubData, tagStr: string,
     buf.applySubstLookups(gsub, lookups, mask, true)
 
 proc applyIndicGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
-    scriptTag, langTag: Tag, userFeatures: openArray[Feature],
+    resolved: LayoutFeatures, userFeatures: openArray[Feature],
     plan: var IndicShapePlan) =
   ## Full Indic GSUB in HarfBuzz stages: locl/ccmp, syllable setup and
   ## initial reordering, basic features, final reordering, remaining
   ## features, then user features.
   buf.applyIndicFeature(gsub, "locl",
-    lookupsForTagScript(gsub, scriptTag, langTag, "locl"), 0u32, true, plan)
+    resolved.lookupGroup(tagFromStr("locl").toU32()).lookupIndices(), 0u32, true, plan)
   buf.applyIndicFeature(gsub, "ccmp",
-    lookupsForTagScript(gsub, scriptTag, langTag, "ccmp"), 0u32, true, plan)
+    resolved.lookupGroup(tagFromStr("ccmp").toU32()).lookupIndices(), 0u32, true, plan)
   buf.setupSyllablesIndic()
   if not buf.successful:
     return
@@ -1075,9 +1058,15 @@ proc applyIndicGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
     let (m, v) = allocMaskBit(uBit, f.value)
     if m == 0u32:
       continue
-    let lks = gsubLookupsForTag(gsub, scriptTag, langTag, f.tag.toU32())
-    if lks.len == 0:
+    let lks = resolved.lookupGroup(f.tag.toU32())
+    if lks.isEmpty:
       continue
     buf.setMasks(v, m, f.start, f.stop)
     buf.applySubstLookups(gsub, lks, m)
   buf.clearSyllables()
+
+proc applyIndicGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
+    scriptTag, langTag: Tag, userFeatures: openArray[Feature],
+    plan: var IndicShapePlan) =
+  buf.applyIndicGsub(sf, gsub, gsub.layoutFeatures(scriptTag, langTag),
+    userFeatures, plan)

@@ -1,5 +1,6 @@
 import std/options
 
+import ../buildmode
 import ../sfnt
 import ./coverage
 
@@ -234,8 +235,50 @@ type
     ## Per lookup table offsets.
     parsed*: seq[bool]
     ## Per lookup parse state.
+    inputFilters: seq[InputFilter]
+    ## Owned by the lazy font-backed cache. Standalone lookup values are editable.
 
 const TagGsub = 0x47535542u32
+
+iterator entries*(lookup: Lookup): LookupEntry =
+  ## Order entries whose subtable exists. Parsed lookups always match;
+  ## a lookup built by hand can name a missing subtable, which is skipped.
+  for e in lookup.order:
+    let n =
+      case e.kind
+      of lkSingle: lookup.singleSubsts.len
+      of lkMultiple: lookup.multipleSubsts.len
+      of lkAlternate: lookup.alternateSubsts.len
+      of lkLigature: lookup.ligatureSubsts.len
+      of lkContext: lookup.contextSubsts.len
+      of lkChain: lookup.chainSubsts.len
+      of lkReverse: lookup.reverseSubsts.len
+      of lkOther: 0
+    if e.kind == lkOther or (e.index >= 0 and e.index < n):
+      yield e
+
+iterator firstCoverages*(lookup: Lookup): lent Coverage =
+  ## Coverages that can start a match, in subtable order.
+  for e in lookup.entries:
+    case e.kind
+    of lkSingle: yield lookup.singleSubsts[e.index].coverage
+    of lkMultiple: yield lookup.multipleSubsts[e.index].coverage
+    of lkAlternate: yield lookup.alternateSubsts[e.index].coverage
+    of lkLigature: yield lookup.ligatureSubsts[e.index].coverage
+    of lkContext:
+      template sub: untyped = lookup.contextSubsts[e.index]
+      if sub.format in [1'u16, 2'u16, 4'u16, 5'u16]:
+        yield sub.coverage
+      elif sub.format in [3'u16, 6'u16]:
+        if sub.coverages.len > 0: yield sub.coverages[0]
+    of lkChain:
+      template sub: untyped = lookup.chainSubsts[e.index]
+      if sub.format in [1'u16, 2'u16, 4'u16, 5'u16]:
+        yield sub.coverage
+      elif sub.format == 3'u16:
+        if sub.inputCoverages.len > 0: yield sub.inputCoverages[0]
+    of lkReverse: yield lookup.reverseSubsts[e.index].coverage
+    of lkOther: discard
 
 proc parseLangSys*(bytes: openArray[uint8], off: int): LangSys =
   ## Parses one language system record.
@@ -1216,7 +1259,7 @@ proc emptyLookup*(): Lookup =
     alternateSubsts: @[], ligatureSubsts: @[], contextSubsts: @[],
     chainSubsts: @[], reverseSubsts: @[], order: @[])
 
-proc gsubLookupCount*(gsub: GsubData): int =
+proc gsubLookupCount*(gsub: GsubData): int {.inline.} =
   ## Bounds for lookup indices. `lookups` is pre-sized to the full
   ## LookupList in both eager and lazy tables.
   if gsub == nil:
@@ -1227,16 +1270,29 @@ proc gsubLookup*(gsub: GsubData, idx: int): lent Lookup =
   ## Borrows a lookup from the fixed-size cache, parsing it on first use.
   if gsub.offsets.len == 0 or gsub.parsed[idx]:
     return gsub.lookups[idx]
-  let lk =
+  var lk =
     try:
       parseLookup(gsub.font.bytes, gsub.lookupBase, gsub.offsets[idx])
     except FontError:
       emptyLookup()
-  gsub.lookups[idx] = lk
+  if idx < gsub.inputFilters.len:
+    gsub.inputFilters[idx] = buildInputFilter(lk)
+  gsub.lookups[idx] = move(lk)
   gsub.parsed[idx] = true
   gsub.lookups[idx]
 
-proc getGsubLookup*(gsub: GsubData, idx: int): Lookup =
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
+proc cachedInputFilter*(gsub: GsubData, idx: int): lent InputFilter {.inline.} =
+  ## The filter of a lookup parsed through `gsubLookup`, else accept all.
+  if idx >= 0 and idx < gsub.inputFilters.len: return gsub.inputFilters[idx]
+  unfilteredInput
+when uncheckedShaping:
+  {.pop.}
+
+proc getGsubLookup*(gsub: GsubData, idx: int): Lookup {.inline.} =
   ## Returns an owned copy of the parsed lookup.
   gsubLookup(gsub, idx)
 
@@ -1290,7 +1346,8 @@ proc parseGsub*(f: SfntFont): Option[GsubData] =
       lookups[i] = emptyLookup()
       parsed[i] = false
     some(GsubData(scripts: scripts, features: features, lookups: lookups,
-      font: f, lookupBase: lookupBase, offsets: offsets, parsed: parsed))
+      font: f, lookupBase: lookupBase, offsets: offsets, parsed: parsed,
+      inputFilters: newSeq[InputFilter](lookupCount)))
   except FontError:
     none(GsubData)
 

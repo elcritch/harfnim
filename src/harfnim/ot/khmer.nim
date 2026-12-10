@@ -51,29 +51,11 @@ type
     nextBit*: uint32
     ## Next free mask bit.
 
-proc lookupsForTagScript(gsub: GsubData, scriptTag, langTag: Tag,
-    tagStr: string): seq[uint16] =
-  # Resolves lookups for one tag under the shaping script.
-  gsubLookupsForTag(gsub, scriptTag, langTag, tagFromStr(tagStr).toU32())
-
-proc newKhmerShapePlan*(gsub: GsubData, scriptTag, langTag: Tag): KhmerShapePlan =
+proc newKhmerShapePlan*(resolved: LayoutFeatures): KhmerShapePlan =
   ## Builds per-shape state: feature lookups resolved once plus mask
   ## bits for the five per-position basic features.
-  let langOpt = gsubLangSys(gsub, scriptTag, langTag)
-  if langOpt.isNone:
-    var nextBit0 = 8u32
-    for i in 0 ..< 9:
-      if KhmerGlobalFeature[i]:
-        result.maskArray[i] = 0u32
-      else:
-        let (m, _) = allocMaskBit(nextBit0, 1u32)
-        result.maskArray[i] = m
-    result.nextBit = nextBit0
-    return
-  let lang = langOpt.get
   for i in 0 ..< 9:
-    result.lookups[i] = gsubLookupsForLang(gsub, lang,
-      tagFromStr(KhmerFeatureTags[i]).toU32())
+    result.lookups[i] = resolved.lookupGroup(tagFromStr(KhmerFeatureTags[i]).toU32()).lookupIndices()
   var nextBit = 8u32
   for i in 0 ..< 9:
     if KhmerGlobalFeature[i]:
@@ -83,11 +65,14 @@ proc newKhmerShapePlan*(gsub: GsubData, scriptTag, langTag: Tag): KhmerShapePlan
       result.maskArray[i] = m
   result.nextBit = nextBit
 
-proc khmerCategory*(g: GlyphInfo): uint8 =
+proc newKhmerShapePlan*(gsub: GsubData, scriptTag, langTag: Tag): KhmerShapePlan {.inline.} =
+  newKhmerShapePlan(gsub.layoutFeatures(scriptTag, langTag))
+
+proc khmerCategory*(g: GlyphInfo): uint8 {.inline.} =
   ## Syllabic category attached during setup (same var slot as Indic).
   g.otShaperCategory()
 
-proc setKhmerCategory*(g: var GlyphInfo, v: uint8) =
+proc setKhmerCategory*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the Khmer category byte.
   g.setOtShaperCategory(v)
 
@@ -224,7 +209,7 @@ proc applyKhmerFeature(buf: var Buffer, gsub: GsubData,
     buf.applySubstLookups(gsub, lookups, mask, true)
 
 proc applyKhmerGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
-    scriptTag, langTag: Tag, userFeatures: openArray[Feature],
+    resolved: LayoutFeatures, userFeatures: openArray[Feature],
     plan: var KhmerShapePlan) =
   ## Full Khmer GSUB: syllable setup and reordering first (masks for
   ## the basic features), then locl/ccmp/clig, the five basic stages,
@@ -235,13 +220,13 @@ proc applyKhmerGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
   if not buf.reorderKhmer(sf, plan):
     return
   buf.applyKhmerFeature(gsub,
-    lookupsForTagScript(gsub, scriptTag, langTag, "locl"), 0u32, true,
+    resolved.lookupGroup(tagFromStr("locl").toU32()).lookupIndices(), 0u32, true,
     plan)
   buf.applyKhmerFeature(gsub,
-    lookupsForTagScript(gsub, scriptTag, langTag, "ccmp"), 0u32, true,
+    resolved.lookupGroup(tagFromStr("ccmp").toU32()).lookupIndices(), 0u32, true,
     plan)
   buf.applyKhmerFeature(gsub,
-    lookupsForTagScript(gsub, scriptTag, langTag, "clig"), 0u32, true,
+    resolved.lookupGroup(tagFromStr("clig").toU32()).lookupIndices(), 0u32, true,
     plan)
   for i in 0 ..< 5:
     buf.applyKhmerFeature(gsub, plan.lookups[i], plan.maskArray[i],
@@ -266,9 +251,15 @@ proc applyKhmerGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
     let (m, v) = allocMaskBit(uBit, f.value)
     if m == 0u32:
       continue
-    let lks = gsubLookupsForTag(gsub, scriptTag, langTag, f.tag.toU32())
-    if lks.len == 0:
+    let lks = resolved.lookupGroup(f.tag.toU32())
+    if lks.isEmpty:
       continue
     buf.setMasks(v, m, f.start, f.stop)
     buf.applySubstLookups(gsub, lks, m)
   buf.clearSyllables()
+
+proc applyKhmerGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
+    scriptTag, langTag: Tag, userFeatures: openArray[Feature],
+    plan: var KhmerShapePlan) =
+  buf.applyKhmerGsub(sf, gsub, gsub.layoutFeatures(scriptTag, langTag),
+    userFeatures, plan)

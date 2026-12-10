@@ -49,7 +49,7 @@ const ArabicJoiningBytes*: array[749, uint8] = [
   0u8,32u8,19u8,119u8,119u8,51u8,51u8,119u8,119u8,119u8,103u8,119u8,119u8,
 ]
 
-proc arabicJoiningB4*(a: openArray[uint8], i: int): uint8 =
+proc arabicJoiningB4*(a: openArray[uint8], i: int): uint8 {.inline.} =
   ## Reads one packed joining nibble.
   uint8((uint16(a[i shr 1]) shr ((i and 1) shl 2)) and 15u16)
 

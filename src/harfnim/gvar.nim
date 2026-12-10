@@ -51,15 +51,15 @@ type
     coords*: seq[float32]
     ## Normalized coordinates.
 
-proc noGvarContext*(): GvarContext =
+proc noGvarContext*(): GvarContext {.inline.} =
   ## Returns the empty gvar context.
   GvarContext(table: GvarTable(ok: false), coords: @[])
 
-proc hasData*(table: GvarTable, coords: openArray[float32]): bool =
+proc hasData*(table: GvarTable, coords: openArray[float32]): bool {.inline.} =
   ## True when tuning data and coordinates are present.
   table.ok and coords.len > 0 and table.axisCount > 0
 
-proc hasData*(c: GvarContext): bool =
+proc hasData*(c: GvarContext): bool {.inline.} =
   ## True when tuning data and coordinates are present.
   c.table.hasData(c.coords)
 
@@ -99,7 +99,7 @@ proc u16(c: var Cursor): uint16 =
   else:
     (hi shl 8) or lo
 
-proc i16(c: var Cursor): int16 =
+proc i16(c: var Cursor): int16 {.inline.} =
   # Reads a big endian int16.
   cast[int16](c.u16())
 
@@ -114,11 +114,11 @@ proc u32(c: var Cursor): uint32 =
   else:
     (a shl 24) or (b shl 16) or (d shl 8) or e
 
-proc i32(c: var Cursor): int32 =
+proc i32(c: var Cursor): int32 {.inline.} =
   # Reads a big endian int32.
   cast[int32](c.u32())
 
-proc f2dot14(c: var Cursor): float64 =
+proc f2dot14(c: var Cursor): float64 {.inline.} =
   # Reads a 2.14 fixed point number.
   float64(c.i16()) / 16384.0
 
@@ -172,7 +172,7 @@ proc parseGvarHeader*(bytes: seq[uint8], off, len: int): GvarTable =
   result = GvarTable(ok: true, axisCount: axisCount, sharedTuples: shared,
     glyphOffsets: offs, base: off, limit: off + len)
 
-proc parseGvar*(bytes: seq[uint8], off, len: int): GvarTable =
+proc parseGvar*(bytes: seq[uint8], off, len: int): GvarTable {.inline.} =
   ## Parses the gvar table and retains an owned copy of its input.
   result = parseGvarHeader(bytes, off, len)
   if result.ok:

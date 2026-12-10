@@ -4,13 +4,13 @@ type
   Script* = distinct Tag
     ## ISO 15924 script wrapping an OpenType tag.
 
-proc scriptFromBytes*(b: array[4, uint8]): Script =
+proc scriptFromBytes*(b: array[4, uint8]): Script {.inline.} =
   ## Builds a script from four big endian bytes.
   Script(tagFromBytes(b))
-proc tag*(s: Script): Tag =
+proc tag*(s: Script): Tag {.inline.} =
   ## Returns the underlying OpenType tag.
   Tag(s)
-proc `==`*(a, b: Script): bool =
+proc `==`*(a, b: Script): bool {.inline.} =
   ## True when both scripts hold the same tag.
   uint32(a) == uint32(b)
 const Common*: Script = Script(tagFromStr("Zyyy"))

@@ -143,7 +143,7 @@ proc outputDottedCircle(buf: var Buffer) =
   buf.scratchFlags = scratch
   slot[].clearContinuation()
 
-proc outputWithDottedCircle(buf: var Buffer) =
+proc outputWithDottedCircle(buf: var Buffer) {.inline.} =
   # Emits the current glyph followed by a dotted circle.
   outputDottedCircle(buf)
   nextConstrainedGlyph(buf)

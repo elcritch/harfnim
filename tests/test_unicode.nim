@@ -221,3 +221,24 @@ test "bidi brackets":
       foundFull = true
   check foundCjk
   check foundFull
+
+test "property lookups stay in bounds for every codepoint":
+  # Shaping can build these lookups without runtime checks
+  # (release builds), so sweep the whole input domain with checks on.
+  var sum = 0'u64
+  for cp in 0u32 .. 0x110000u32:
+    sum += uint64(ucdGc(cp)) + uint64(ucdCcc(cp)) + uint64(ucdSc(cp)) +
+      uint64(ucdDm(cp)) + uint64(cast[uint32](ucdBmg(cp))) +
+      uint64(modifiedCombiningClass(cp)) + uint64(spaceFallback(cp)) +
+      uint64(ord(scriptFor(cp))) + uint64(ord(bidiClassFor(cp)))
+    if isDefaultIgnorable(cp): inc sum
+    if isEmojiExtendedPictographic(cp): inc sum
+    if mirroringFor(cp).isSome: inc sum
+    if verticalAlternate(cp).isSome: inc sum
+    if decompose(cp).isSome: inc sum
+  for cp in [0x110001u32, 0xFFFFFFu32, high(uint32)]:
+    discard ucdGc(cp) + ucdCcc(cp) + ucdSc(cp) + uint8(ucdDm(cp))
+    discard ucdBmg(cp)
+    discard scriptFor(cp)
+    discard decompose(cp)
+  check sum > 0

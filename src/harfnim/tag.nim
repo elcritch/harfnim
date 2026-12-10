@@ -2,12 +2,12 @@ type
   Tag* = distinct uint32
     ## Four byte OpenType tag wrapping a uint32.
 
-proc makeTag*(a, b, c, d: char): Tag =
+proc makeTag*(a, b, c, d: char): Tag {.inline.} =
   ## Builds a tag from four characters.
   Tag((uint32(uint8(a)) shl 24) or (uint32(uint8(b)) shl 16) or
     (uint32(uint8(c)) shl 8) or uint32(uint8(d)))
 
-proc tagFromBytes*(b: array[4, uint8]): Tag =
+proc tagFromBytes*(b: array[4, uint8]): Tag {.inline.} =
   ## Builds a tag from four big endian bytes.
   Tag((uint32(b[0]) shl 24) or (uint32(b[1]) shl 16) or (uint32(b[2]) shl 8) or
     uint32(b[3]))
@@ -19,7 +19,7 @@ proc tagFromStr*(s: string): Tag =
     b[i] = if i < s.len: uint8(s[i]) else: uint8(' ')
   tagFromBytes(b)
 
-proc toBytes*(t: Tag): array[4, uint8] =
+proc toBytes*(t: Tag): array[4, uint8] {.inline.} =
   ## Splits a tag into four big endian bytes.
   let v = uint32(t)
   [uint8(v shr 24), uint8(v shr 16), uint8(v shr 8), uint8(v)]
@@ -31,21 +31,21 @@ proc toStr*(t: Tag): string =
   for i in 0 ..< 4:
     result[i] = char(b[i])
 
-proc toU32*(t: Tag): uint32 =
+proc toU32*(t: Tag): uint32 {.inline.} =
   ## Returns the raw uint32 value.
   uint32(t)
-proc fromU32*(v: uint32): Tag =
+proc fromU32*(v: uint32): Tag {.inline.} =
   ## Wraps a raw uint32 as a tag.
   Tag(v)
 
-proc `==`*(a, b: Tag): bool =
+proc `==`*(a, b: Tag): bool {.inline.} =
   ## True when both tags hold the same bytes.
   uint32(a) == uint32(b)
-proc `$`*(t: Tag): string =
+proc `$`*(t: Tag): string {.inline.} =
   ## Renders a tag as a four character string.
   t.toStr()
 
-proc isNull*(t: Tag): bool =
+proc isNull*(t: Tag): bool {.inline.} =
   ## True when the tag is all zero.
   uint32(t) == 0
 
@@ -67,9 +67,9 @@ proc toLower*(t: Tag): Tag =
     o[i] = if c >= uint8('A') and c <= uint8('Z'): c + 32u8 else: c
   tagFromBytes(o)
 
-proc defaultScriptTag*(): Tag =
+proc defaultScriptTag*(): Tag {.inline.} =
   ## The default OpenType script tag.
   tagFromStr("DFLT")
-proc defaultLanguageTag*(): Tag =
+proc defaultLanguageTag*(): Tag {.inline.} =
   ## The default OpenType language tag.
   tagFromStr("dflt")

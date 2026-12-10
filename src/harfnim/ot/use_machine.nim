@@ -42,7 +42,7 @@ type
     ## first look-ahead past `UseMaxSyllableLookahead`.
     seen*: seq[(uint32, uint32)]
 
-proc newUseSyllableLookaheadMemo*(): UseSyllableLookaheadMemo =
+proc newUseSyllableLookaheadMemo*(): UseSyllableLookaheadMemo {.inline.} =
   ## Builds an empty memo; the backing store is allocated on first use.
   UseSyllableLookaheadMemo(seen: @[])
 

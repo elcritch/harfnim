@@ -74,7 +74,7 @@ type
     horizontal*: seq[HintSegment]
     vertical*: seq[HintSegment]
 
-proc isOpposite*(a, b: HintDir): bool =
+proc isOpposite*(a, b: HintDir): bool {.inline.} =
   ## True when two directions oppose (Up/Down, Left/Right).
   (a == hdUp and b == hdDown) or (a == hdDown and b == hdUp) or
     (a == hdRight and b == hdLeft) or (a == hdLeft and b == hdRight)

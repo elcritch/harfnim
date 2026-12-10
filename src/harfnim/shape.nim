@@ -10,6 +10,7 @@
 
 import std/options
 
+import ./buildmode
 import ./aat/morx
 import ./buffer
 import ./direction
@@ -31,6 +32,7 @@ import ./ot/khmer
 import ./ot/language as otLanguage
 import ./ot/map
 import ./ot/maskbits
+import ./ot/plan
 import ./ot/myanmar
 import ./ot/shaper
 import ./ot/thai
@@ -41,6 +43,13 @@ export feature
 export font
 export tag
 
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
+
 type
   ShapePlan* = object
     ## Reusable shaping plan.
@@ -50,15 +59,13 @@ type
     ## OpenType language tag.
     features*: seq[Feature]
     ## Requested features.
+    prepared: CompiledLayout
     positioningTags: Option[tuple[script, lang, gsubScript, gsubLang: Tag]]
 
 proc newShapePlan*(scriptTag, langTag: Tag,
     features: openArray[Feature]): ShapePlan =
   ## Builds a shaping plan, copying the feature list.
-  var feats = newSeq[Feature](features.len)
-  for i in 0 ..< features.len:
-    feats[i] = features[i]
-  ShapePlan(scriptTag: scriptTag, langTag: langTag, features: feats)
+  ShapePlan(scriptTag: scriptTag, langTag: langTag, features: @features)
 
 proc scriptTagForBuffer(b: Buffer): Tag =
   if b.script.isNone:
@@ -135,9 +142,14 @@ proc insertDottedCircle(b: var Buffer) =
 proc setBaseAdvances(b: var Buffer, sf: ShaperFont) =
   # Sets base advances from scaled font metrics.
   if b.direction.isHorizontal():
-    for i in 0 ..< b.len:
-      if i < b.info.len and i < b.pos.len:
-        b.pos[i].xAdvance = sf.hAdvance(newGlyphId(b.info[i].glyphId))
+    let font = sf.font
+    let varied = sf.varCoords.len > 0
+    for i in 0 ..< min(b.len, min(b.info.len, b.pos.len)):
+      let gid = b.info[i].glyphId
+      var adv = font.hAdvance(gid)
+      if varied:
+        adv += font.hAdvanceDelta(gid, sf.varCoords)
+      b.pos[i].xAdvance = sf.scale.clampXAdvance(sf.scale.scaleX(adv))
   else:
     # TODO: vertical origin adjustment (needs vOrigin from extents/metrics).
     for i in 0 ..< b.len:
@@ -151,7 +163,7 @@ proc setFallbackSpaceAdvances(buf: var Buffer, sf: ShaperFont) =
   let em = int64(if horizontal: sf.scale.scaleX(upem) else: sf.scale.scaleY(upem))
   let sign = if horizontal: 1'i64 else: -1'i64
   let invisible = buf.invisibleGlyph()
-  for i in 0 ..< buf.len:
+  for i in 0 ..< min(buf.len, min(buf.info.len, buf.pos.len)):
     let kind = buf.info[i].unicodeSpaceFallbackType()
     if kind != SpaceNotSpace and not buf.info[i].ligated():
       var advance = int64(if horizontal: buf.pos[i].xAdvance else: buf.pos[i].yAdvance)
@@ -244,8 +256,8 @@ proc prepareArabicMasks*(buf: var Buffer): ArabicMasks =
     if m != 0u32:
       buf.setMasks(v, m, GlobalStart, GlobalEnd)
 
-proc applyArabicGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
-    langTag: Tag, userFeatures: openArray[Feature], sf: ShaperFont,
+proc applyArabicGsub(buf: var Buffer, gsub: GsubData, resolved: LayoutFeatures,
+    userFeatures: openArray[Feature], sf: ShaperFont,
     am: ArabicMasks) =
   ## Ordered Arabic GSUB with precomputed masks (call after mapping).
   let maskArray = am.actions
@@ -257,21 +269,18 @@ proc applyArabicGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
   let ligaMask = am.ligaMask
   let cligMask = am.cligMask
   let msetMask = am.msetMask
-  let langOpt = gsubLangSys(gsub, scriptTag, langTag)
-  template lookupsFor(tagStr: string): seq[uint16] =
-    if langOpt.isNone: @[]
-    else: gsubLookupsForLang(gsub, langOpt.get,
-      tagFromStr(tagStr).toU32())
+  template lookupsFor(tagStr: string): untyped =
+    resolved.lookupGroup(tagFromStr(tagStr).toU32())
   # Order mirrors harfrust arabic collect_features (pauses between each).
   template applyMasked(tagStr: string, mask: uint32) =
     if mask != 0u32:
       let lks = lookupsFor(tagStr)
-      if lks.len > 0:
+      if not lks.isEmpty:
         buf.applySubstLookups(gsub, lks, mask)
   applyMasked("stch", stchMask)
   # Record stch multiplications for the justification pass, mirroring
   # harfrust record_stch (a GSUB pause right after stch).
-  buf.recordStch(stchMask != 0u32 and lookupsFor("stch").len > 0)
+  buf.recordStch(stchMask != 0u32 and not lookupsFor("stch").isEmpty)
   applyMasked("ccmp", ccmpMask)
   applyMasked("locl", loclMask)
   const arabTags = ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"]
@@ -283,7 +292,7 @@ proc applyArabicGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
   if isArab:
     var needsFallback = true
     for t in arabTags:
-      if lookupsFor(t).len > 0:
+      if not lookupsFor(t).isEmpty:
         needsFallback = false
         break
     if needsFallback and rligMask != 0u32:
@@ -371,13 +380,15 @@ proc applyArabicGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
     let (m, v) = allocMaskBit(uBit, f.value)
     if m == 0u32:
       continue
-    let lks =
-      if langOpt.isNone: @[]
-      else: gsubLookupsForLang(gsub, langOpt.get, f.tag.toU32())
-    if lks.len == 0:
+    let lks = resolved.lookupGroup(f.tag.toU32())
+    if lks.isEmpty:
       continue
     buf.setMasks(v, m, f.start, f.stop)
     buf.applySubstLookups(gsub, lks, m)
+
+proc applyArabicGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
+    langTag: Tag, userFeatures: openArray[Feature], sf: ShaperFont, am: ArabicMasks) =
+  buf.applyArabicGsub(gsub, gsub.layoutFeatures(scriptTag, langTag), userFeatures, sf, am)
 
 proc applyArabicFallback*(buf: var Buffer, sf: ShaperFont,
     am: ArabicMasks) =
@@ -435,46 +446,10 @@ proc applyArabicFallback*(buf: var Buffer, sf: ShaperFont,
 proc applyDefaultGpos*(buf: var Buffer, gpos: GposData, scriptTag,
     langTag: Tag, userFeatures: openArray[Feature], scale: Scale,
     store: VarStore = VarStore(), coords: seq[float32] = @[]) =
-  ## Applies mark/mkmk/curs/dist/abvm/blwm by default plus user features.
-  const autoTags = ["abvm", "blwm", "mark", "mkmk", "curs", "dist"]
-  let langOpt = gposLangSys(gpos, scriptTag, langTag)
-  if langOpt.isNone:
-    return
-  let lang = langOpt.get
-  var nextBit = 8u32
-  var autoMasks: array[6, tuple[mask, val: uint32]]
-  for i in 0 ..< 6:
-    autoMasks[i] = allocMaskBit(nextBit, 1u32)
-  for i, t in autoTags:
-    let (m, v) = autoMasks[i]
-    if m == 0u32:
-      continue
-    let lks = gposLookupsForLang(gpos, lang, tagFromStr(t).toU32())
-    if lks.len == 0:
-      continue
-    buf.setMasks(v, m, GlobalStart, GlobalEnd)
-    buf.applyPosLookups(gpos, lks, m, scale, store, coords)
-  # User-requested GPOS (kern etc) with shared allocation above arabic bits.
-  # Features already applied above with automatic masks are skipped.
-  var uBit = nextBit
-  for f in userFeatures:
-    if f.value == 0u32:
-      continue
-    var covered = false
-    for t in autoTags:
-      if f.tag.toU32() == tagFromStr(t).toU32():
-        covered = true
-        break
-    if covered:
-      continue
-    let (m, v) = allocMaskBit(uBit, f.value)
-    if m == 0u32:
-      continue
-    let lks = gposLookupsForLang(gpos, lang, f.tag.toU32())
-    if lks.len == 0:
-      continue
-    buf.setMasks(v, m, f.start, f.stop)
-    buf.applyPosLookups(gpos, lks, m, scale, store, coords)
+  ## Applies automatic Arabic positioning features followed by user features.
+  let resolved = gpos.layoutFeatures(scriptTag, langTag)
+  buf.applyGposFeatures(gpos, resolved, resolved.featureSteps(userFeatures, true),
+    scale, store, coords)
 
 proc zeroMarkWidths(buf: var Buffer, adjust: bool, classes: Option[ClassDef]) =
   const GdefMark = 3'u32
@@ -492,7 +467,7 @@ proc zeroMarkWidths(buf: var Buffer, adjust: bool, classes: Option[ClassDef]) =
       buf.pos[i].xAdvance = 0i32
       buf.pos[i].yAdvance = 0i32
 
-proc zeroMarkWidths*(buf: var Buffer, adjust: bool) =
+proc zeroMarkWidths*(buf: var Buffer, adjust: bool) {.inline.} =
   ## Zeroes advances of marks classified in the buffer, optionally shifting offsets.
   buf.zeroMarkWidths(adjust, none(ClassDef))
 
@@ -554,7 +529,7 @@ proc zeroWidthDefaultIgnorables*(buf: var Buffer) =
       else:
         buf.pos[i].yOffset = 0i32
 
-func clampPosition(value: int64): int32 =
+func clampPosition(value: int64): int32 {.inline.} =
   int32(clamp(value, int64(low(int32)), int64(high(int32))))
 
 func fallbackMarkX(mark: GlyphExtents, width: int64, placement: uint8,
@@ -657,7 +632,7 @@ proc fallbackPositionMarks(buf: var Buffer, sf: ShaperFont, adjust: bool) =
   if base >= 0 and count > base + 1:
     buf.positionFallbackCluster(sf, base, count, gap, adjust)
 
-proc fallbackPositionMarks*(buf: var Buffer, sf: ShaperFont) =
+proc fallbackPositionMarks*(buf: var Buffer, sf: ShaperFont) {.inline.} =
   ## Positions marks around a base glyph when no layout table positioned them.
   buf.fallbackPositionMarks(sf, buf.direction.isForward())
 
@@ -690,11 +665,7 @@ proc finalizeGlyphFlags(buf: var Buffer) =
       buf.info[i].mask = (buf.info[i].mask and not DefinedGlyphFlagBits) or mask
     first = after
 
-proc shapePlan*(font: ShaperFont, buf: var Buffer,
-    features: openArray[Feature]): ShapePlan =
-  ## Guesses segment properties and builds a plan. The script tag
-  ## prefers the current-spec xxx2 tag (xxx3 first) when the font
-  ## carries it, mirroring harfrust script resolution.
+proc automaticTags(font: ShaperFont, buf: var Buffer): LayoutTags =
   buf.guessSegmentProperties()
   let oldScriptTag = scriptTagForBuffer(buf)
   let candidates =
@@ -707,45 +678,48 @@ proc shapePlan*(font: ShaperFont, buf: var Buffer,
     let gsub = gsubOpt.get
     scriptTag = chooseGsubScript(gsub, buf.script, oldScriptTag)
     langTag = selectLanguageTag(gsub.scripts, scriptTag, candidates)
-  result = newShapePlan(scriptTag, langTag, features)
+  result[substitution] = (scriptTag, langTag)
+  result[positioning] = result[substitution]
 
   let gposOpt = font.cachedGpos()
   if gposOpt.isSome:
     let gpos = gposOpt.get
     let posScriptTag = chooseGposScript(gpos, buf.script, oldScriptTag)
     let posLangTag = selectLanguageTag(gpos.scripts, posScriptTag, candidates)
-    if posScriptTag != scriptTag or posLangTag != langTag:
-      result.positioningTags = some((posScriptTag, posLangTag, scriptTag, langTag))
+    result[positioning] = (posScriptTag, posLangTag)
 
-proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
-  ## Shapes with a prebuilt plan.
-  buf.guessSegmentProperties()
-  let sf = font
-  # Layout tables are parsed before normalization: shaper selection
-  # (Hebrew composition) and the GPOS-mark gate need them upfront.
-  # Parsed once per shaper (see cachedGsub); re-parsing per shape call
-  # cost milliseconds on large fonts.
-  let gsubOpt = sf.cachedGsub()
-  let gposOpt = sf.cachedGpos()
-  let morxOpt = sf.cachedMorx()
-  var posScriptTag = plan.scriptTag
-  var posLangTag = plan.langTag
-  if plan.positioningTags.isSome:
-    let tags = plan.positioningTags.get
-    # Caller-supplied plan tags override the automatic selection.
-    if plan.scriptTag == tags.gsubScript and plan.langTag == tags.gsubLang:
-      posScriptTag = tags.script
-      posLangTag = tags.lang
-  let scriptShaper = shaperForBuffer(buf, gsubOpt, plan.scriptTag)
+proc shapePlan*(font: ShaperFont, buf: var Buffer,
+    features: openArray[Feature]): ShapePlan =
+  ## Compiles the feature schedule for this font and the buffer's segment properties.
+  let tags = font.automaticTags(buf)
+  let sub = tags[substitution]
+  let pos = tags[positioning]
+  result = newShapePlan(sub.script, sub.lang, features)
+  result.prepared = font.preparedFor(tags, features)
+  if pos != sub:
+    result.positioningTags = some((pos.script, pos.lang, sub.script, sub.lang))
+
+proc shapePrepared(sf: ShaperFont, buf: var Buffer, plan: CompiledLayout) =
+  # Length and operation budgets scale with the input, so hostile
+  # lookups cannot grow the buffer or loop without bound.
+  buf.enter()
+  defer: buf.leave()
+  if not buf.checkSpans():
+    return
+  let gsubOpt = plan.gsub
+  let gposOpt = plan.gpos
+  template morxOpt: untyped = sf.cachedMorx()
+  let sub = plan.tables[substitution]
+  let pos = plan.tables[positioning]
+  let scriptTag = plan.tags[substitution].script
+  let scriptShaper = shaperForBuffer(buf, gsubOpt, scriptTag)
   # AAT morx replaces OpenType shaping, like harfrust's DUMBER shaper
   # downgrade: complex shapers stand down when morx applies.
   let useMorx = morxOpt.isSome and
     (buf.direction.isHorizontal() or gsubOpt.isNone)
   let shaper = (if useMorx: skDefault else: scriptShaper)
   let useArabic = shaper == skArabic
-  var hasGposMark = false
-  if gposOpt.isSome:
-    hasGposMark = gposHasMark(gposOpt.get, posScriptTag, posLangTag)
+  let hasGposMark = pos.hasFeature(dfMark)
   buf.allocateUnicodeVars()
   var scratch = buf.scratchFlags
   for i in 0 ..< buf.len:
@@ -824,56 +798,53 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   buf.allocateGsubGposVars()
   synthesizeGlyphClasses(buf)
   if useMorx and morxOpt.isSome:
-    let featOpt = sf.cachedFeat()
-    let featList = if featOpt.isSome: featOpt.get else: @[]
-    let amap = compileAatMap(morxOpt.get.chains, featList, plan.features)
+    template featOpt: untyped = sf.cachedFeat()
+    let amap =
+      if featOpt.isSome: compileAatMap(morxOpt.get.chains, featOpt.get, plan.features)
+      else: compileAatMap(morxOpt.get.chains, @[], plan.features)
     buf.applyMorx(morxOpt.get, amap, uint32(sf.font.numGlyphs))
     buf.removeDeletedGlyphs()
   elif useArabic and haveArabicMasks:
     if gsubOpt.isSome:
-      buf.applyArabicGsub(gsubOpt.get, plan.scriptTag, plan.langTag,
+      buf.applyArabicGsub(gsubOpt.get, sub,
         plan.features, sf, arabicMasks)
     else:
       buf.applyArabicFallback(sf, arabicMasks)
   elif shaper == skHangul and haveHangulMasks:
     if gsubOpt.isSome:
-      buf.applyHangulGsub(gsubOpt.get, plan.scriptTag, plan.langTag,
+      buf.applyHangulGsub(gsubOpt.get, sub,
         plan.features, hangulMasks)
     # Without GSUB there is nothing to apply: decomposition already
     # happened in preprocessing.
   elif shaper == skIndic:
     if gsubOpt.isSome:
-      var indicPlan = newIndicShapePlan(gsubOpt.get, plan.scriptTag,
-        plan.langTag, buf.script)
-      buf.applyIndicGsub(sf, gsubOpt.get, plan.scriptTag, plan.langTag,
+      var indicPlan = newIndicShapePlan(gsubOpt.get, scriptTag, sub, buf.script)
+      buf.applyIndicGsub(sf, gsubOpt.get, sub,
         plan.features, indicPlan)
     else:
       buf.clearSyllables()
   elif shaper == skKhmer:
     if gsubOpt.isSome:
-      var khmerPlan = newKhmerShapePlan(gsubOpt.get, plan.scriptTag,
-        plan.langTag)
-      buf.applyKhmerGsub(sf, gsubOpt.get, plan.scriptTag, plan.langTag,
+      var khmerPlan = newKhmerShapePlan(sub)
+      buf.applyKhmerGsub(sf, gsubOpt.get, sub,
         plan.features, khmerPlan)
     else:
       buf.clearSyllables()
   elif shaper == skMyanmar:
     if gsubOpt.isSome:
-      buf.applyMyanmarGsub(sf, gsubOpt.get, plan.scriptTag,
-        plan.langTag, plan.features)
+      buf.applyMyanmarGsub(sf, gsubOpt.get, sub, plan.features)
     else:
       buf.clearSyllables()
   elif shaper == skUse:
     if gsubOpt.isSome:
       var usePlan = newUseShapePlan()
-      buf.applyUseGsub(sf, gsubOpt.get, plan.scriptTag, plan.langTag,
+      buf.applyUseGsub(sf, gsubOpt.get, sub,
         plan.features, usePlan)
     else:
       buf.clearSyllables()
   else:
     if gsubOpt.isSome:
-      buf.applyGsubFeatures(gsubOpt.get, plan.scriptTag, plan.langTag,
-        plan.features)
+      buf.applyGsubFeatures(gsubOpt.get, sub, plan.steps[substitution])
   buf.hideDefaultIgnorables(sf)
   buf.clearPositions()
   buf.positionStart()
@@ -881,12 +852,9 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   if (buf.scratchFlags and ScratchFlagHasSpaceFallback) != 0:
     buf.setFallbackSpaceAdvances(sf)
   if gposOpt.isSome:
-    if useArabic:
-      buf.applyDefaultGpos(gposOpt.get, posScriptTag, posLangTag,
-        plan.features, sf.scale, sf.font.gdefVarStore, sf.varCoords)
-    else:
-      buf.applyGposFeatures(gposOpt.get, posScriptTag, posLangTag,
-        plan.features, sf.scale, sf.font.gdefVarStore, sf.varCoords)
+    let steps {.cursor.} = if useArabic: plan.arabicPositioning else: plan.steps[positioning]
+    buf.applyGposFeatures(gposOpt.get, pos, steps, sf.scale,
+      sf.font.gdefVarStore, sf.varCoords)
   # Legacy `kern` table, mirroring harfrust position_by_plan: it runs
   # after GPOS when kerning was requested but GPOS supplied no kern
   # feature for the script.
@@ -900,13 +868,11 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   var kernRan = false
   var hasCrossKern = false
   if kernRequested:
-    let kernOpt = sf.cachedKern()
-    if kernOpt.isSome and kernOpt.get.subtables.len > 0:
-      var hasGposKern = false
-      if gposOpt.isSome:
-        hasGposKern = gposLookupsForTag(gposOpt.get, posScriptTag,
-          posLangTag, kernTag.toU32()).len > 0
-      if not hasGposKern:
+    let hasGposKern = gposOpt.isSome and
+      not pos.lookupGroup(kernTag.toU32()).isEmpty
+    if not hasGposKern:
+      template kernOpt: untyped = sf.cachedKern()
+      if kernOpt.isSome and kernOpt.get.subtables.len > 0:
         for sub in kernOpt.get.subtables:
           if sub.crossStream:
             hasCrossKern = true
@@ -941,8 +907,23 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   buf.finalizeGlyphFlags()
   buf.deallocateGsubGposVars()
 
+proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
+  ## Shapes with a prebuilt plan. Edited tags/features and other fonts are supported.
+  buf.guessSegmentProperties()
+  var tags: LayoutTags
+  tags[substitution] = (plan.scriptTag, plan.langTag)
+  tags[positioning] = tags[substitution]
+  if plan.positioningTags.isSome:
+    let t = plan.positioningTags.get
+    if plan.scriptTag == t.gsubScript and plan.langTag == t.gsubLang:
+      tags[positioning] = (t.script, t.lang)
+  font.shapePrepared(buf, font.preparedFor(tags, plan.features, plan.prepared))
+
 proc shape*(font: ShaperFont, buf: var Buffer,
     features: openArray[Feature] = []) =
-  ## Plans and shapes in one call.
-  let plan = shapePlan(font, buf, features)
-  shapeWithPlan(font, buf, plan)
+  ## Plans and shapes in one call, reusing the most recent feature schedule.
+  let tags = font.automaticTags(buf)
+  font.shapePrepared(buf, font.preparedFor(tags, features))
+
+when uncheckedShaping:
+  {.pop.}

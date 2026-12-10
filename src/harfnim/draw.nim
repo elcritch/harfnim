@@ -75,11 +75,11 @@ type
     maxItems*: int
     ## Maximum entries before eviction.
 
-proc roundHalfAway*(v: float64): int32 =
+proc roundHalfAway*(v: float64): int32 {.inline.} =
   ## Rounds half away from zero.
   if v >= 0.0: int32(v + 0.5) else: int32(v - 0.5)
 
-proc newOutlineCache*(maxItems = 256): OutlineCache =
+proc newOutlineCache*(maxItems = 256): OutlineCache {.inline.} =
   ## Creates a bounded outline cache.
   OutlineCache(items: initTable[uint32, Option[GlyphOutline]](), order: @[],
     maxItems: maxItems)

@@ -27,11 +27,11 @@ type
     bufferScript*: Script
     ## Buffer script for mismatch errors.
 
-proc alreadyShapedError*(): ref ShapeError =
+proc alreadyShapedError*(): ref ShapeError {.inline.} =
   ## Builds the already shaped error.
   (ref ShapeError)(msg: "buffer already holds shaped glyphs", kind: seAlreadyShaped)
 
-proc directionUnsetError*(): ref ShapeError =
+proc directionUnsetError*(): ref ShapeError {.inline.} =
   ## Builds the direction unset error.
   (ref ShapeError)(msg: "buffer has no direction set", kind: seDirectionUnset)
 

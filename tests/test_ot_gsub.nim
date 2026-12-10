@@ -1002,6 +1002,39 @@ test "font without gsub parses to none":
   let f = parseFont(buildFont(@[], false))
   check parseGsub(f).isNone
 
+test "lookup groups preserve required features and repeated language entries":
+  for tag in [tagFromStr("liga").toU32(), tagFromStr("ss01").toU32()]:
+    let gsub = GsubData(features: @[(tag, @[2'u16, 1]), (tag, @[4'u16])])
+    let lang = LangSys(requiredFeature: 1, featureIndices: @[0'u16, 1])
+    let resolved = collectFeatures(gsub, some(lang))
+    check resolved.lookupGroup(tag).lookupIndices() == @[4'u16, 2, 1, 4]
+
+test "compiled plans honor edits, custom ranges, and the receiving font":
+  proc face(replacement: uint16): ShaperFont =
+    newShaperFont(parseFont(buildFont(buildGsubSingle("ss01",
+      @[1'u16], @[replacement], 0, false, 0))))
+  proc glyphs(sf: ShaperFont, plan: ShapePlan): seq[uint32] =
+    var b = newBuffer()
+    b.pushStr("AA")
+    sf.shapeWithPlan(b, plan)
+    for glyph in b.glyphInfosView(): result.add(glyph.glyphId)
+
+  let first = face(2)
+  let second = face(3)
+  var sample = newBuffer()
+  sample.pushStr("AA")
+  var plan = first.shapePlan(sample, [newFeature(tagFromStr("ss01"), 1, 1, 2)])
+  check first.glyphs(plan) == @[1'u32, 2]
+  check second.glyphs(plan) == @[1'u32, 3]
+  plan.features[0].start = 0
+  plan.features[0].stop = 1
+  check first.glyphs(plan) == @[2'u32, 1]
+  plan.features[0].value = 0
+  check first.glyphs(plan) == @[1'u32, 1]
+  plan.features[0] = globalFeature(tagFromStr("ss01"))
+  plan.scriptTag = tagFromStr("arab")
+  check first.glyphs(plan) == @[1'u32, 1]
+
 proc oneLanguageLookup(script, language, feature: string,
     subtable: seq[uint8]): seq[uint8] =
   # A single type-1 lookup associated only with the named language system.

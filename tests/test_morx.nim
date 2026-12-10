@@ -191,9 +191,14 @@ proc morxFont(mark: uint16 = 0): seq[uint8] =
   hmtx.putI16(0i16)
   var loca = @[0u8, 0u8, 0u8, 0u8]
   let tables = @[
-    ("head", head), ("hhea", buildHhea()), ("maxp", maxp),
-    ("hmtx", hmtx), ("cmap", buildCmap(mark)), ("loca", loca),
-    ("morx", buildMorx()), ("feat", buildFeat()),
+    ("head", head),
+    ("hhea", buildHhea()),
+    ("maxp", maxp),
+    ("hmtx", hmtx),
+    ("cmap", buildCmap(mark)),
+    ("loca", loca),
+    ("morx", buildMorx()),
+    ("feat", buildFeat()),
   ]
   result = @[]
   result.putU32(0x00010000u32)
@@ -220,8 +225,7 @@ proc morxTable(): MorxTable =
   doAssert t.ok
   parseMorxTable(f.bytes, t.offset, t.len)
 
-proc shapeGids(gids: openArray[uint32], map: AatMap,
-    morx: MorxTable): Buffer =
+proc shapeGids(gids: openArray[uint32], map: AatMap, morx: MorxTable): Buffer =
   ## Shapes raw glyph ids the way the shaper would: per-subtable
   ## substitution in logical order, then deleted-glyph removal.
   result = newBuffer()
@@ -234,8 +238,7 @@ proc shapeGids(gids: openArray[uint32], map: AatMap,
   removeDeletedGlyphs(result)
 
 proc allFlagsMap(morx: MorxTable): AatMap =
-  AatMap(chainFlags: @[@[(flags: 0xFFFFFFFFu32, first: 0u32,
-    last: high(uint32))]])
+  AatMap(chainFlags: @[@[(flags: 0xFFFFFFFFu32, first: 0u32, last: high(uint32))]])
 
 test "morx parses chains and subtables":
   let m = morxTable()
@@ -262,8 +265,10 @@ test "morx noncontextual substitutes glyphs":
 test "morx ligature forms fi":
   let m = morxTable()
   let subs = m.chains[0].subtables[1]
-  let onlyLig = MorxTable(ok: true, chains: @[MorxChain(
-    defaultFlags: 0xFFFFFFFFu32, features: @[], subtables: @[subs])])
+  let onlyLig = MorxTable(
+    ok: true,
+    chains: @[MorxChain(defaultFlags: 0xFFFFFFFFu32, features: @[], subtables: @[subs])],
+  )
   let b = shapeGids([10u32, 11u32], allFlagsMap(onlyLig), onlyLig)
   check b.len == 1
   check b.info[0].glyphId == 90u32
@@ -276,19 +281,20 @@ test "morx feature flags gate subtables":
   let feat = parseFeat(f.bytes, t.offset, t.len)
   check feat.len == 1
   check feat[0].kind == 1u16
-  let chains = @[MorxChain(defaultFlags: 0u32, features: @[(
-    kind: 1u16, setting: 2u16, enable: 2u32, disable: 0xFFFFFFFFu32)],
-    subtables: @[])]
-  let onMap = compileAatMap(chains, feat,
-    @[globalFeature(tagFromStr("liga"), 1)])
+  let chains = @[
+    MorxChain(
+      defaultFlags: 0u32,
+      features: @[(kind: 1u16, setting: 2u16, enable: 2u32, disable: 0xFFFFFFFFu32)],
+      subtables: @[],
+    )
+  ]
+  let onMap = compileAatMap(chains, feat, @[globalFeature(tagFromStr("liga"), 1)])
   check onMap.chainFlags.len == 1
   check onMap.chainFlags[0][0].flags == 2u32
-  let offMap = compileAatMap(chains, feat,
-    @[globalFeature(tagFromStr("liga"), 0)])
+  let offMap = compileAatMap(chains, feat, @[globalFeature(tagFromStr("liga"), 0)])
   check offMap.chainFlags.len == 1
   check offMap.chainFlags[0][0].flags == 0u32
-  let otherMap = compileAatMap(chains, feat,
-    @[globalFeature(tagFromStr("kern"), 1)])
+  let otherMap = compileAatMap(chains, feat, @[globalFeature(tagFromStr("kern"), 1)])
   check otherMap.chainFlags[0][0].flags == 0u32
 
 test "morx removes deleted glyphs":
@@ -300,6 +306,67 @@ test "morx removes deleted glyphs":
   check b.len == 2
   check b.info[0].glyphId == uint32('a')
   check b.info[1].glyphId == uint32('c')
+
+test "morx state entries require complete rows and entry records":
+  var machine = MorxStateTable(
+    ok: true,
+    nClasses: 1,
+    nStates: 1,
+    rows: @[0u16],
+    entrySize: 4,
+    pool: @[0u8, 0, 0, 0],
+  )
+  check machine.stateEntry(0u16, 0u16).ok
+  machine.pool.setLen(3)
+  check not machine.stateEntry(0u16, 0u16).ok
+  machine.entrySize = 3
+  check not machine.stateEntry(0u16, 0u16).ok
+  machine.entrySize = 4
+  machine.rows.setLen(0)
+  check not machine.stateEntry(0u16, 0u16).ok
+
+proc insertionMorx(activeClass: int): seq[uint8] =
+  var body: seq[uint8]
+  for field in [5'u32, 20, 28, 38, 54]:
+    body.putU32(field)
+  # Format 8 class lookup maps glyph 10 to class 4. Glyph 11 is unmapped.
+  for field in [8'u16, 10, 1, 4]:
+    body.putU16(field)
+  for cls in 0 ..< 5:
+    body.putU16(uint16(cls == activeClass))
+  # The second entry inserts glyph 90 before advancing the cursor.
+  for field in [0'u16, 0, 0xFFFF, 0xFFFF, 0, 0x0820, 0, 0xFFFF, 90]:
+    body.putU16(field)
+  let subLength = uint32(body.len + 12)
+  for field in [0x00010000'u32, 1, 1, 16 + subLength, 0, 1, subLength, 0x20000005, 1]:
+    result.putU32(field)
+  result.add(body)
+
+test "morx filtering preserves end-of-text and unmapped-glyph transitions":
+  let amap = AatMap(chainFlags: @[@[(flags: 1'u32, first: 0'u32, last: high(uint32))]])
+  for activeClass in [0, 1]:
+    let data = insertionMorx(activeClass)
+    let table = parseMorxTable(data, 0, data.len)
+    check table.ok
+    var buf = newBuffer()
+    buf.pushCodepoints([11'u32])
+    buf.setDirection(dirLeftToRight)
+    buf.applyMorx(table, amap, 100)
+    check buf.successful
+    let expected =
+      if activeClass == 0:
+        @[11'u32, 90]
+      else:
+        @[90'u32, 11]
+    var glyphs: seq[uint32]
+    for i in 0 ..< buf.len:
+      glyphs.add(buf.info[i].glyphId)
+    check glyphs == expected
+
+test "morx rejects a truncated chain":
+  let data = insertionMorx(0)
+  check not parseMorxTable(data, 0, data.len - 1).ok
+  check not parseMorxTable(data, 0, data.len + 1).ok
 
 proc buildMorxCtx(): seq[uint8] =
   # One contextual subtable: A DEL B fuses B into glyph 90 only when
@@ -325,15 +392,15 @@ proc buildMorxCtx(): seq[uint8] =
   st.putU16(11u16)
   st.putU16(3u16)
   # State array: three rows of four classes.
-  for v in [0u16, 1u16, 0u16, 0u16,
-      0u16, 0u16, 2u16, 0u16,
-      0u16, 0u16, 0u16, 3u16]:
+  for v in [0u16, 1u16, 0u16, 0u16, 0u16, 0u16, 2u16, 0u16, 0u16, 0u16, 0u16, 3u16]:
     st.putU16(v)
   # Entry pool: null, next state, next state, substitute current.
-  for e in [(0u16, 0u16, 0xFFFFu16, 0xFFFFu16),
-      (1u16, 0u16, 0xFFFFu16, 0xFFFFu16),
-      (2u16, 0u16, 0xFFFFu16, 0xFFFFu16),
-      (0u16, 0u16, 0xFFFFu16, 0u16)]:
+  for e in [
+    (0u16, 0u16, 0xFFFFu16, 0xFFFFu16),
+    (1u16, 0u16, 0xFFFFu16, 0xFFFFu16),
+    (2u16, 0u16, 0xFFFFu16, 0xFFFFu16),
+    (0u16, 0u16, 0xFFFFu16, 0u16),
+  ]:
     st.putU16(e[0])
     st.putU16(e[1])
     st.putU16(e[2])
@@ -387,8 +454,12 @@ proc morxCtxFont(): seq[uint8] =
   morx.putU32(1u32)
   morx.add(chain)
   let tables = @[
-    ("head", head), ("hhea", buildHhea()), ("maxp", maxp),
-    ("hmtx", hmtx), ("cmap", buildCmap()), ("loca", loca),
+    ("head", head),
+    ("hhea", buildHhea()),
+    ("maxp", maxp),
+    ("hmtx", hmtx),
+    ("cmap", buildCmap()),
+    ("loca", loca),
     ("morx", morx),
   ]
   result = @[]
@@ -416,7 +487,16 @@ proc shapeCtx(gids: openArray[uint32]): Buffer =
   doAssert t.ok
   let m = parseMorxTable(f.bytes, t.offset, t.len)
   doAssert m.ok and m.chains.len == 1
-  echo "DBG nsub=", m.chains[0].subtables.len, " kind=", m.chains[0].subtables[0].kind, " ncl=", m.chains[0].subtables[0].machine.nClasses, " nst=", m.chains[0].subtables[0].machine.nStates, " nsubs=", m.chains[0].subtables[0].subs.len
+  echo "DBG nsub=",
+    m.chains[0].subtables.len,
+    " kind=",
+    m.chains[0].subtables[0].kind,
+    " ncl=",
+    m.chains[0].subtables[0].machine.nClasses,
+    " nst=",
+    m.chains[0].subtables[0].machine.nStates,
+    " nsubs=",
+    m.chains[0].subtables[0].subs.len
   result = newBuffer()
   result.pushStr("abc")
   doAssert result.len == gids.len
@@ -426,10 +506,15 @@ proc shapeCtx(gids: openArray[uint32]): Buffer =
       # Planted deletions behave like driver-produced ones.
       result.scratchFlags = result.scratchFlags or ScratchFlagShaper0
   result.setDirection(dirLeftToRight)
-  let map = AatMap(chainFlags: @[@[(flags: 0xFFFFFFFFu32,
-    first: 0u32, last: high(uint32))]])
-  discard applyMorxSubtable(m.chains[0].subtables[0], result,
-    uint32(f.numGlyphs), 0xFFFFFFFFu32, map.chainFlags[0])
+  let map =
+    AatMap(chainFlags: @[@[(flags: 0xFFFFFFFFu32, first: 0u32, last: high(uint32))]])
+  discard applyMorxSubtable(
+    m.chains[0].subtables[0],
+    result,
+    uint32(f.numGlyphs),
+    0xFFFFFFFFu32,
+    map.chainFlags[0],
+  )
   removeDeletedGlyphs(result)
 
 test "morx routes deleted glyphs through class 2":
@@ -448,10 +533,10 @@ test "morx routes deleted glyphs through class 2":
   check c.info[1].glyphId == 11u32
   check c.info[2].glyphId == 12u32
 
-
 test "AAT substitution preserves the script's fallback positioning policy":
   for (script, mark, text, expectedAdvance) in [
-      (Thai, 0x0E48u16, "A่", 500i32), (Latin, 0x0301u16, "Á", 0i32)]:
+    (Thai, 0x0E48u16, "A่", 500i32), (Latin, 0x0301u16, "Á", 0i32)
+  ]:
     let font = newShaperFont(parseFont(morxFont(mark)))
     var buf = newBuffer()
     buf.pushStr(text)

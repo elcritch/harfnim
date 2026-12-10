@@ -12,6 +12,7 @@
 
 import std/options
 
+import ../buildmode
 import ../sfnt
 import ../varstore
 import ./coverage
@@ -134,6 +135,9 @@ type
   PosLookupEntry* = tuple[kind: GposLookupKind, index: int]
     ## Subtable reference in application order.
 
+  PosInputFilter* = InputFilter
+    ## First-glyph coverage of one parsed GPOS lookup.
+
   MarkSub* = object
     ## Mark-to-base / mark-to-mark shared layout: mark coverage drives the
     ## index, base coverage selects the attachment target.
@@ -228,8 +232,64 @@ type
     ## Per lookup table offsets.
     parsed*: seq[bool]
     ## Per lookup parse state.
+    inputFilters: seq[PosInputFilter]
+    ## Owned by the lazy font-backed cache. Standalone lookup values are editable.
+    peeked: seq[bool]
+    ## Per lookup: the filter was read from the bytes before parsing.
 
 const TagGpos = 0x47504F53u32
+
+iterator entries*(lookup: PosLookup): PosLookupEntry =
+  ## Order entries whose subtable exists. Parsed lookups always match;
+  ## a lookup built by hand can name a missing subtable, which is skipped.
+  for e in lookup.order:
+    let n =
+      case e.kind
+      of pkSingle: lookup.singlePos.len
+      of pkPair: lookup.pairPos.len
+      of pkCursive: lookup.cursivePos.len
+      of pkMarkBase: lookup.markBasePos.len
+      of pkMarkLig: lookup.markLigPos.len
+      of pkMarkMark: lookup.markMarkPos.len
+      of pkContext: lookup.contextPos.len
+      of pkChain: lookup.chainPos.len
+      of pkOther: 0
+    if e.kind == pkOther or (e.index >= 0 and e.index < n):
+      yield e
+
+iterator firstCoverages*(lookup: PosLookup): lent Coverage =
+  for e in lookup.entries:
+    case e.kind
+    of pkSingle: yield lookup.singlePos[e.index].coverage
+    of pkPair: yield lookup.pairPos[e.index].coverage
+    of pkCursive: yield lookup.cursivePos[e.index].coverage
+    of pkMarkBase: yield lookup.markBasePos[e.index].markCoverage
+    of pkMarkLig: yield lookup.markLigPos[e.index].markCoverage
+    of pkMarkMark: yield lookup.markMarkPos[e.index].markCoverage
+    of pkContext:
+      template sub: untyped = lookup.contextPos[e.index]
+      if sub.format in [3'u16, 6'u16]:
+        if sub.coverages.len > 0: yield sub.coverages[0]
+      else:
+        yield sub.coverage
+    of pkChain:
+      template sub: untyped = lookup.chainPos[e.index]
+      if sub.format == 3:
+        if sub.inputCoverages.len > 0: yield sub.inputCoverages[0]
+      else:
+        yield sub.coverage
+    of pkOther: discard
+
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
+proc cachedInputFilter*(gpos: GposData, idx: int): lent InputFilter {.inline.} =
+  ## The filter of a lookup parsed through `gposLookup`, else accept all.
+  if idx >= 0 and idx < gpos.inputFilters.len: return gpos.inputFilters[idx]
+  unfilteredInput
+when uncheckedShaping:
+  {.pop.}
 
 proc valueRecordLen*(format: uint16): int =
   ## Counts value bytes for a value format.
@@ -1065,26 +1125,91 @@ proc emptyPosLookup*(): PosLookup =
     markLigPos: @[], markMarkPos: @[], contextPos: @[], chainPos: @[],
     order: @[])
 
-proc gposLookupCount*(gpos: GposData): int =
+proc gposLookupCount*(gpos: GposData): int {.inline.} =
   ## Bounds for lookup indices.
   if gpos == nil:
     return 0
   gpos.lookups.len
 
+type CoverageList = object
+  # Coverages standing in for a lookup when building its filter.
+  items: seq[Coverage]
+
+iterator firstCoverages(list: CoverageList): lent Coverage =
+  for c in list.items:
+    yield c
+
+proc peekMarkFilter(bytes: openArray[uint8], tableOff, off: int,
+    filter: var InputFilter): bool =
+  # Builds the filter of a mark attachment lookup from its mark coverages
+  # alone, so a lookup that cannot match never parses its anchors. Reads
+  # the same coverages the full parse would use, so the filter is never
+  # narrower. False for any other lookup or anything unexpected.
+  try:
+    let base = tableOff + off
+    if base < 0 or base + 6 > bytes.len:
+      return false
+    let lookupType = readU16(bytes, base)
+    let subCount = int(readU16(bytes, base + 4))
+    if base + 6 + subCount * 2 > bytes.len:
+      return false
+    var list = CoverageList()
+    for i in 0 ..< subCount:
+      var sub = base + int(readU16(bytes, base + 6 + i * 2))
+      var kind = lookupType
+      if kind == GposExtensionPos:
+        if sub + 8 > bytes.len or readU16(bytes, sub) != 1u16:
+          return false
+        kind = readU16(bytes, sub + 2)
+        let extOffset = int(readU32(bytes, sub + 4))
+        if extOffset == 0:
+          return false
+        sub += extOffset
+      if kind != GposMarkBasePos and kind != GposMarkLigPos and
+          kind != GposMarkMarkPos:
+        return false
+      if sub + 4 > bytes.len or readU16(bytes, sub) != 1u16:
+        return false
+      list.items.add(parseCoverage(bytes, sub + int(readU16(bytes, sub + 2))))
+    filter = buildInputFilter(list)
+    true
+  except FontError:
+    false
+
 proc gposLookup*(gpos: GposData, idx: int): lent PosLookup =
   ## Borrows a lookup from the fixed-size cache, parsing it on first use.
   if gpos.offsets.len == 0 or gpos.parsed[idx]:
     return gpos.lookups[idx]
-  let lk =
+  var lk =
     try:
       parsePosLookup(gpos.font.bytes, gpos.lookupBase, gpos.offsets[idx])
     except FontError:
       emptyPosLookup()
-  gpos.lookups[idx] = lk
+  if idx < gpos.inputFilters.len:
+    gpos.inputFilters[idx] = buildInputFilter(lk)
+  gpos.lookups[idx] = move(lk)
   gpos.parsed[idx] = true
   gpos.lookups[idx]
 
-proc getGposLookup*(gpos: GposData, idx: int): PosLookup =
+proc gposInputFilter*(gpos: GposData, idx: int): lent InputFilter =
+  ## The first-glyph filter of a lookup, parsing as little as possible:
+  ## mark attachment lookups read only their mark coverages, others parse
+  ## through `gposLookup`. Accepts all for eagerly parsed tables. Fetch
+  ## it again after `gposLookup`, which replaces a peeked filter.
+  if idx < 0 or idx >= gpos.inputFilters.len or idx >= gpos.parsed.len or
+      idx >= gpos.peeked.len or idx >= gpos.offsets.len:
+    return unfilteredInput
+  if not gpos.parsed[idx] and not gpos.peeked[idx]:
+    gpos.peeked[idx] = true
+    var filter = InputFilter()
+    if gpos.font != nil and peekMarkFilter(gpos.font.bytes, gpos.lookupBase,
+        gpos.offsets[idx], filter):
+      gpos.inputFilters[idx] = move(filter)
+    else:
+      discard gposLookup(gpos, idx)
+  gpos.inputFilters[idx]
+
+proc getGposLookup*(gpos: GposData, idx: int): PosLookup {.inline.} =
   ## Returns an owned copy of the parsed lookup.
   gposLookup(gpos, idx)
 
@@ -1135,6 +1260,8 @@ proc parseGpos*(f: SfntFont): Option[GposData] =
       lookups[i] = emptyPosLookup()
       parsed[i] = false
     some(GposData(scripts: scripts, features: features, lookups: lookups,
-      font: f, lookupBase: lookupBase, offsets: offsets, parsed: parsed))
+      font: f, lookupBase: lookupBase, offsets: offsets, parsed: parsed,
+      inputFilters: newSeq[PosInputFilter](lookupCount),
+      peeked: newSeq[bool](lookupCount)))
   except FontError:
     none(GposData)

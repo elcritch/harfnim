@@ -6,8 +6,9 @@
 ## class-based (formats 2/3), cross-stream, and tuple-variation
 ## subtables are skipped with TODO. Wide (24-bit) formats are deferred.
 
-import std/options
+import std/[algorithm, options]
 
+import ../buildmode
 import ../sfnt
 
 export sfnt
@@ -24,14 +25,21 @@ type
     ## True for cross stream kerning.
     pairs*: seq[KernPair]
     ## Sorted kerning pairs.
+    leftFirst: uint32
+    leftStart: seq[uint32]
+    ## Pairs whose left glyph is `leftFirst + k` start at `leftStart[k]`
+    ## and end at `leftStart[k + 1]`; empty when the span is too wide.
 
   KernData* = object
     ## Parsed kern table.
     subtables*: seq[KernSubtable]
     ## Format 0 subtables.
 
-const TagKern = 0x6B65726Eu32
+const
+  TagKern = 0x6B65726Eu32
     # kern table tag.
+  MaxKernLeftSpan = 16384
+    # Widest left glyph range given a per-glyph start index.
 
 proc parseKernPairs(bytes: openArray[uint8], off, count,
     tableEnd: int): seq[KernPair] =
@@ -44,34 +52,69 @@ proc parseKernPairs(bytes: openArray[uint8], off, count,
     let base = off + i * 6
     result.add((readU16(bytes, base), readU16(bytes, base + 2),
       int32(readI16(bytes, base + 4))))
-  # Keep pairs sorted for binary search; stable for well-formed fonts.
+  # Keep pairs sorted for binary search. Fonts store them sorted; a
+  # stable merge sort keeps hostile orders at O(n log n).
+  var sorted = true
   for i in 1 ..< result.len:
-    let cur = result[i]
-    var j = i
-    while j > 0 and (result[j - 1].left, result[j - 1].right) >
-        (cur.left, cur.right):
-      result[j] = result[j - 1]
-      dec j
-    result[j] = cur
+    if (result[i - 1].left, result[i - 1].right) >
+        (result[i].left, result[i].right):
+      sorted = false
+      break
+  if not sorted:
+    result.sort(proc(a, b: KernPair): int =
+      cmp((a.left, a.right), (b.left, b.right)))
 
+proc kernSubtable(horizontal, cross: bool,
+    pairs: sink seq[KernPair]): KernSubtable =
+  # Builds a subtable and indexes its sorted pairs by left glyph.
+  result = KernSubtable(horizontal: horizontal, crossStream: cross,
+    pairs: pairs)
+  let n = result.pairs.len
+  if n == 0:
+    return
+  let first = int(result.pairs[0].left)
+  let span = int(result.pairs[n - 1].left) - first + 1
+  if span > MaxKernLeftSpan:
+    return
+  result.leftFirst = uint32(first)
+  result.leftStart = newSeq[uint32](span + 1)
+  var i = 0
+  for k in 0 .. span:
+    while i < n and int(result.pairs[i].left) < first + k:
+      inc i
+    result.leftStart[k] = uint32(i)
+
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 proc kernValueAt*(sub: KernSubtable, left, right: uint32): int32 =
   ## Binary searches the pair value; zero on miss.
   if left > 0xFFFFu32 or right > 0xFFFFu32 or sub.pairs.len == 0:
     return 0i32
-  let l = uint16(left)
-  let r = uint16(right)
+  # Pairs sort by (left, right); a packed key keeps that order.
+  let key = (left shl 16) or right
   var lo = 0
   var hi = sub.pairs.len
+  if sub.leftStart.len > 1:
+    # Only the left glyph's own pairs; `pairs` is public, so clamp.
+    let k = left - sub.leftFirst
+    if k >= uint32(sub.leftStart.len - 1):
+      return 0i32
+    lo = int(sub.leftStart[k])
+    hi = min(int(sub.leftStart[k + 1]), hi)
   while lo < hi:
     let mid = (lo + hi) shr 1
-    let p = sub.pairs[mid]
-    if (p.left, p.right) < (l, r):
+    let p = (uint32(sub.pairs[mid].left) shl 16) or uint32(sub.pairs[mid].right)
+    if p < key:
       lo = mid + 1
-    elif (p.left, p.right) > (l, r):
+    elif p > key:
       hi = mid
     else:
-      return p.value
+      return sub.pairs[mid].value
   0i32
+when uncheckedShaping:
+  {.pop.}
 
 proc parseKernTable*(bytes: openArray[uint8], off: int): KernData =
   ## Parses MS and Apple kern layouts, skipping other formats.
@@ -117,8 +160,7 @@ proc parseKernTable*(bytes: openArray[uint8], off: int): KernData =
       let nPairs = int(readU16(bytes, pos + 8))
       try:
         let pairs = parseKernPairs(bytes, pos + 16, nPairs, pos + length)
-        result.subtables.add(KernSubtable(horizontal: horizontal,
-          crossStream: cross, pairs: pairs))
+        result.subtables.add(kernSubtable(horizontal, cross, pairs))
       except FontError:
         discard
       pos += length
@@ -146,8 +188,7 @@ proc parseKernTable*(bytes: openArray[uint8], off: int): KernData =
       let nPairs = int(readU16(bytes, pos + 6))
       try:
         let pairs = parseKernPairs(bytes, pos + 14, nPairs, pos + length)
-        result.subtables.add(KernSubtable(horizontal: horizontal,
-          crossStream: cross, pairs: pairs))
+        result.subtables.add(kernSubtable(horizontal, cross, pairs))
       except FontError:
         discard
       pos += length
