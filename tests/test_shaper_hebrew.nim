@@ -333,3 +333,35 @@ test "hebrew latin mixed runs shape with per-run direction":
     (gid: 22u32, cluster: 1u32), (gid: 23u32, cluster: 1u32),
     (gid: 21u32, cluster: 1u32), (gid: 20u32, cluster: 1u32),
     (gid: 11u32, cluster: 9u32)]
+
+test "hebrew qamats is positioned below the base without GPOS":
+  proc rectangleGlyph(yMin, xMax, yMax: int16): seq[uint8] =
+    result.putI16(1)
+    result.putI16(0)
+    result.putI16(yMin)
+    result.putI16(xMax)
+    result.putI16(yMax)
+    result.putU16(3)
+    result.putU16(0)
+    for _ in 0 ..< 4:
+      result.add(1u8) # On-curve point, signed 16-bit coordinate deltas.
+    for delta in [0i16, xMax, 0i16, -xMax, yMin, 0i16, yMax - yMin, 0i16]:
+      result.putI16(delta)
+
+  let base = rectangleGlyph(0, 500, 700)
+  let mark = rectangleGlyph(-100, 100, 0)
+  var tables = baseTables(buildCmap(@[(0x05D0u16, 1u16), (0x05B8u16, 2u16)]))
+  var loca: seq[uint8]
+  loca.putU16(0)
+  loca.putU16(0)
+  loca.putU16(uint16(base.len div 2))
+  for _ in 3 .. 12:
+    loca.putU16(uint16((base.len + mark.len) div 2))
+  tables[^1].data = loca
+  tables.add(("glyf", base & mark))
+
+  let shaped = shapeRunDir(buildFontRaw(tables), "אָ", dirRightToLeft)
+  check shaped.len == 2
+  check shaped.info[0].glyphId == 2u32
+  check shaped.pos[0].xAdvance == 0
+  check shaped.pos[0].yOffset == -62

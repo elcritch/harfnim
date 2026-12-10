@@ -28,6 +28,7 @@ import ./ot/hangul
 import ./ot/hebrew
 import ./ot/indic
 import ./ot/khmer
+import ./ot/language as otLanguage
 import ./ot/map
 import ./ot/maskbits
 import ./ot/myanmar
@@ -49,6 +50,7 @@ type
     ## OpenType language tag.
     features*: seq[Feature]
     ## Requested features.
+    positioningTags: Option[tuple[script, lang, gsubScript, gsubLang: Tag]]
 
 proc newShapePlan*(scriptTag, langTag: Tag,
     features: openArray[Feature]): ShapePlan =
@@ -59,19 +61,29 @@ proc newShapePlan*(scriptTag, langTag: Tag,
   ShapePlan(scriptTag: scriptTag, langTag: langTag, features: feats)
 
 proc scriptTagForBuffer(b: Buffer): Tag =
-  # Derives the script tag, defaulting when the script is unknown.
-  if b.script.isSome:
-    # TODO: full ISO 15924 to OpenType script-tag mapping (harfrust
-    # hb_ot_tag_from_script has special cases); lowercasing covers
-    # Latin, Arabic, and most scripts in our synthetic fonts.
-    b.script.get.tag().toLower()
-  else:
-    defaultScriptTag()
+  if b.script.isNone:
+    return defaultScriptTag()
+  let script = b.script.get
+  case script.tag().toStr()
+  of "Hira", "Hrkt": tagFromStr("kana")
+  of "Laoo": tagFromStr("lao")
+  of "Nkoo": tagFromStr("nko")
+  of "Vaii": tagFromStr("vai")
+  of "Yiii": tagFromStr("yi")
+  else: script.tag().toLower()
 
-proc langTagForBuffer(b: Buffer): Tag =
-  # TODO: BCP47 to OpenType language-tag mapping (harfrust map language).
-  # For now always the default language system.
-  discard b
+proc selectLanguageTag(scripts: openArray[tuple[tag: uint32, script: ScriptTable]],
+    scriptTag: Tag, candidates: otLanguage.LanguageTags): Tag =
+  if not candidates[0].isNull():
+    for record in scripts:
+      if record.tag == scriptTag.toU32():
+        for candidate in candidates:
+          if candidate.isNull():
+            break
+          for langSys in record.script.langSys:
+            if langSys.tag == candidate.toU32():
+              return candidate
+        break
   defaultLanguageTag()
 
 proc shaperForBuffer(buf: Buffer, gsubOpt: Option[GsubData],
@@ -490,6 +502,13 @@ proc recategorizeMarks*(buf: var Buffer) =
   for i in 0 ..< min(buf.len, buf.info.len):
     if buf.info[i].generalCategory() == GcNonSpacingMark:
       let placement = case buf.info[i].modifiedCombiningClass()
+        of classes[10], classes[11], classes[12], classes[13], classes[14],
+            classes[15], classes[16], classes[17], classes[18], classes[20],
+            classes[22]: CcBelow
+        of classes[23]: CcAttachedAbove
+        of classes[24]: CcAboveRight
+        of classes[19], classes[25]: CcAboveLeft
+        of classes[26]: CcAbove
         of classes[29], classes[32]: CcBelow # Arabic kasratan and kasra.
         of classes[27], classes[28], classes[30], classes[31], classes[33],
             classes[34], classes[35], classes[36]: CcAbove
@@ -677,11 +696,26 @@ proc shapePlan*(font: ShaperFont, buf: var Buffer,
   ## prefers the current-spec xxx2 tag (xxx3 first) when the font
   ## carries it, mirroring harfrust script resolution.
   buf.guessSegmentProperties()
-  var scriptTag = scriptTagForBuffer(buf)
+  let oldScriptTag = scriptTagForBuffer(buf)
+  let candidates =
+    if buf.language.isSome: otLanguage.openTypeLanguageTags(buf.language.get)
+    else: default(otLanguage.LanguageTags)
+  var scriptTag = oldScriptTag
+  var langTag = defaultLanguageTag()
   let gsubOpt = font.cachedGsub()
-  if gsubOpt.isSome and buf.script.isSome:
-    scriptTag = chooseGsubScript(gsubOpt.get, buf.script, scriptTag)
-  newShapePlan(scriptTag, langTagForBuffer(buf), features)
+  if gsubOpt.isSome:
+    let gsub = gsubOpt.get
+    scriptTag = chooseGsubScript(gsub, buf.script, oldScriptTag)
+    langTag = selectLanguageTag(gsub.scripts, scriptTag, candidates)
+  result = newShapePlan(scriptTag, langTag, features)
+
+  let gposOpt = font.cachedGpos()
+  if gposOpt.isSome:
+    let gpos = gposOpt.get
+    let posScriptTag = chooseGposScript(gpos, buf.script, oldScriptTag)
+    let posLangTag = selectLanguageTag(gpos.scripts, posScriptTag, candidates)
+    if posScriptTag != scriptTag or posLangTag != langTag:
+      result.positioningTags = some((posScriptTag, posLangTag, scriptTag, langTag))
 
 proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   ## Shapes with a prebuilt plan.
@@ -694,17 +728,24 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   let gsubOpt = sf.cachedGsub()
   let gposOpt = sf.cachedGpos()
   let morxOpt = sf.cachedMorx()
-  var shaper = shaperForBuffer(buf, gsubOpt, plan.scriptTag)
+  var posScriptTag = plan.scriptTag
+  var posLangTag = plan.langTag
+  if plan.positioningTags.isSome:
+    let tags = plan.positioningTags.get
+    # Caller-supplied plan tags override the automatic selection.
+    if plan.scriptTag == tags.gsubScript and plan.langTag == tags.gsubLang:
+      posScriptTag = tags.script
+      posLangTag = tags.lang
+  let scriptShaper = shaperForBuffer(buf, gsubOpt, plan.scriptTag)
   # AAT morx replaces OpenType shaping, like harfrust's DUMBER shaper
   # downgrade: complex shapers stand down when morx applies.
   let useMorx = morxOpt.isSome and
     (buf.direction.isHorizontal() or gsubOpt.isNone)
-  if useMorx and shaper != skDefault:
-    shaper = skDefault
+  let shaper = (if useMorx: skDefault else: scriptShaper)
   let useArabic = shaper == skArabic
   var hasGposMark = false
   if gposOpt.isSome:
-    hasGposMark = gposHasMark(gposOpt.get, plan.scriptTag, plan.langTag)
+    hasGposMark = gposHasMark(gposOpt.get, posScriptTag, posLangTag)
   buf.allocateUnicodeVars()
   var scratch = buf.scratchFlags
   for i in 0 ..< buf.len:
@@ -841,10 +882,10 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
     buf.setFallbackSpaceAdvances(sf)
   if gposOpt.isSome:
     if useArabic:
-      buf.applyDefaultGpos(gposOpt.get, plan.scriptTag, plan.langTag,
+      buf.applyDefaultGpos(gposOpt.get, posScriptTag, posLangTag,
         plan.features, sf.scale, sf.font.gdefVarStore, sf.varCoords)
     else:
-      buf.applyGposFeatures(gposOpt.get, plan.scriptTag, plan.langTag,
+      buf.applyGposFeatures(gposOpt.get, posScriptTag, posLangTag,
         plan.features, sf.scale, sf.font.gdefVarStore, sf.varCoords)
   # Legacy `kern` table, mirroring harfrust position_by_plan: it runs
   # after GPOS when kerning was requested but GPOS supplied no kern
@@ -863,8 +904,8 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
     if kernOpt.isSome and kernOpt.get.subtables.len > 0:
       var hasGposKern = false
       if gposOpt.isSome:
-        hasGposKern = gposLookupsForTag(gposOpt.get, plan.scriptTag,
-          plan.langTag, kernTag.toU32()).len > 0
+        hasGposKern = gposLookupsForTag(gposOpt.get, posScriptTag,
+          posLangTag, kernTag.toU32()).len > 0
       if not hasGposKern:
         for sub in kernOpt.get.subtables:
           if sub.crossStream:
@@ -876,9 +917,11 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   # (adjust_mark_positioning_when_zeroing). The Thai, Indic, Khmer,
   # Myanmar, and USE shapers (like the other syllabic shapers) opt out
   # of fallback positioning.
-  let fallbackAllowed = not gposOpt.isSome and shaper != skThai and
-    shaper != skIndic and shaper != skKhmer and shaper != skMyanmar and
-    shaper != skUse and (not kernRan or not hasCrossKern)
+  # AAT substitutes in place of the script shaper but leaves this
+  # positioning policy intact.
+  let fallbackAllowed = gposOpt.isNone and
+    scriptShaper notin {skThai, skIndic, skKhmer, skMyanmar, skUse} and
+    (not kernRan or not hasCrossKern)
   # Attachment offsets use the final advances, including zero-width marks.
   if not useMorx:
     let adjust = gposOpt.isNone and (not kernRan or not hasCrossKern) and

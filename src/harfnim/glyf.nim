@@ -211,8 +211,8 @@ proc xformPt(x, y: int32, a, b, c, d, e, f: float64): tuple[x, y: int32] =
 
 proc decodeGlyphOutlines*(bytes: openArray[uint8], off, len: int,
     glyphAt: proc(gid: uint32): tuple[ok: bool, off, len: int] {.closure.},
-    depth: int = 0, gid: uint32 = 0u32,
-    gvar: GvarContext = noGvarContext()): Option[seq[TTContour]] =
+    depth: int, gid: uint32, gvar: GvarTable, variationBytes: seq[uint8],
+    coords: openArray[float32]): Option[seq[TTContour]] =
   ## Decodes the glyph at `off`/`len` into point contours. Composite
   ## components resolve through `glyphAt`. When `gvar` carries
   ## variation data, per-glyph deltas apply in glyph space before
@@ -234,7 +234,7 @@ proc decodeGlyphOutlines*(bytes: openArray[uint8], off, len: int,
   r.pos += 8
   if numContours > 0:
     let csOpt = decodeSimple(r, numContours)
-    if csOpt.isNone or not gvar.hasData():
+    if csOpt.isNone or not gvar.hasData(coords):
       return csOpt
     # Flatten, apply gvar deltas (base kept on malformed data), and
     # rebuild the contours with identical on-curve flags.
@@ -251,7 +251,7 @@ proc decodeGlyphOutlines*(bytes: openArray[uint8], off, len: int,
       ends.add(xs.len - 1)
     if xs.len == 0:
       return csOpt
-    discard applyGvarDeltas(gvar, int(gid), xs.len, ends, xs, ys)
+    discard applyGvarDeltas(gvar, variationBytes, coords, int(gid), xs.len, ends, xs, ys)
     var outCs: seq[TTContour] = @[]
     var start = 0
     for e in ends:
@@ -313,7 +313,7 @@ proc decodeGlyphOutlines*(bytes: openArray[uint8], off, len: int,
       discard
     else:
       let sub = decodeGlyphOutlines(bytes, ga.off, ga.len, glyphAt,
-        depth + 1, uint32(compGid), gvar)
+        depth + 1, uint32(compGid), gvar, variationBytes, coords)
       if sub.isNone:
         return none(seq[TTContour])
       var e, f: float64
@@ -370,6 +370,14 @@ proc decodeGlyphOutlines*(bytes: openArray[uint8], off, len: int,
   if acc.len == 0:
     return none(seq[TTContour])
   some(acc)
+
+proc decodeGlyphOutlines*(bytes: openArray[uint8], off, len: int,
+    glyphAt: proc(gid: uint32): tuple[ok: bool, off, len: int] {.closure.},
+    depth: int = 0, gid: uint32 = 0u32,
+    gvar: GvarContext = noGvarContext()): Option[seq[TTContour]] =
+  ## Decodes contours using the owning context's variation bytes.
+  decodeGlyphOutlines(bytes, off, len, glyphAt, depth, gid, gvar.table,
+    gvar.table.bytes, gvar.coords)
 
 proc drawGlyfGlyph*(bytes: openArray[uint8], off, len: int,
     glyphAt: proc(gid: uint32): tuple[ok: bool, off, len: int] {.closure.},
