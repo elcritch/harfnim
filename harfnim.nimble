@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.2.2"
+version       = "0.3.0"
 author        = "George Lemon"
 description   = "Pure Nim port of the HarfBuzz text shaping engine"
 license       = "MIT"
