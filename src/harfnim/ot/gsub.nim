@@ -1273,7 +1273,7 @@ proc parseGsub*(f: SfntFont): Option[GsubData] =
   if not ok or len < 10:
     return none(GsubData)
   try:
-    let bytes = f.bytes
+    let bytes {.cursor.} = f.bytes
     if off + 10 > bytes.len:
       raise newException(FontError, "short GSUB header")
     let scripts = parseScriptList(bytes, off + int(readU16(bytes, off + 4)))
