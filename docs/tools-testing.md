@@ -29,6 +29,24 @@ clue build tools/conformance.nim --out:/tmp/conformance
 Current status: 484 pass, 0 fail, 20 expected fail (fallback mark
 positioning on fonts without usable Arabic mark data).
 
+## Language tag data
+
+The checked-in OpenType language table records the HarfBuzz version used
+to generate it. Install that version to reproduce the table, then run
+the standalone generator:
+
+```sh
+nim c -d:ssl --out:/tmp/gen-language-tags tools/gen_language_tags.nim
+/tmp/gen-language-tags > /tmp/harfnim-language-data.nim
+```
+
+The generator looks for the shared library using the system loader and
+`pkg-config`. Pass the library path as the first argument to select an
+installation. The generator downloads the matching HarfBuzz `COPYING`
+file. To regenerate offline, pass the matching local `COPYING` file as the
+second argument. An offline build can omit `-d:ssl`. Review the generated
+file before replacing `src/harfnim/ot/language_data.nim`.
+
 ## Bench
 
 `tools/bench_shape.nim` is a synthetic micro benchmark with no external
