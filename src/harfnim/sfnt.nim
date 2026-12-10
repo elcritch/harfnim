@@ -525,7 +525,7 @@ proc applyAvarMap*(segments: seq[AvarSegment], v: float32): float32 =
       return t0 + t * (t1 - t0)
   segments[^1].toV
 
-proc parseFontData(bytes: seq[uint8], faceIndex: int): SfntFont =
+proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
   # Parses one face from raw bytes, handling TTC collections.
   if bytes.len < 12:
     raise newException(FontError, "font too small for offset table")
@@ -552,7 +552,6 @@ proc parseFontData(bytes: seq[uint8], faceIndex: int): SfntFont =
       raise newException(FontError, "table out of bounds")
     tables.add(TableEntry(tag: tag, offset: off, length: len))
   new(result)
-  result.bytes = bytes
   result.tables = tables
   result.locaCache = LocaCache()
   result.cmapOffset = -1
@@ -647,6 +646,7 @@ proc parseFontData(bytes: seq[uint8], faceIndex: int): SfntFont =
     if varStoreOff != 0:
       result.gdefVarStore = parseItemVariationStore(bytes,
         gdef.offset + varStoreOff, gdef.len - varStoreOff)
+  result.bytes = move(bytes)
 
 proc parseFont*(data: openArray[uint8], faceIndex: int = 0): SfntFont =
   ## Parses a font from bytes, selecting a collection face by index.
