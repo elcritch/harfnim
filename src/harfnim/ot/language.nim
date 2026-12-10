@@ -34,6 +34,13 @@ func primaryLanguageTags(code: string): LanguageTags =
       code[0].toUpperAscii(), code[1].toUpperAscii(), code[2].toUpperAscii(), ' '
     )
 
+func normalizePrivateLanguageTag(tag: Tag): Tag =
+  if tag.toUpper() == defaultScriptTag():
+    # The script default is DFLT, but the language default is dflt.
+    Tag(tag.toU32() xor 0x20202020u32)
+  else:
+    tag
+
 func privateLanguageTag(parts: openArray[string]): Tag =
   # HarfBuzz convention for requesting a literal OpenType language tag.
   for i, part in parts:
@@ -48,32 +55,26 @@ func privateLanguageTag(parts: openArray[string]): Tag =
             value = (value shl 4) or uint32(ord(c) - ord('a') + 10)
           else:
             return Tag(0)
-        return Tag(value)
+        return normalizePrivateLanguageTag(Tag(value))
       if part.len in 5 .. 8:
         let code = part[4 .. ^1]
         for c in code:
           if not c.isAlphaNumeric():
             return Tag(0)
-        return tagFromStr(code.toUpperAscii())
+        return normalizePrivateLanguageTag(tagFromStr(code.toUpperAscii()))
 
-func chineseLanguageTags(primary, script, region: string): LanguageTags =
+func chineseLanguageTags(script, region: string): LanguageTags =
   if script == "hans":
     return languageTags("ZHS")
-  case primary
-  of "lzh":
-    languageTags("ZHT")
-  of "yue":
+  case region
+  of "hk":
     languageTags("ZHH")
+  of "mo":
+    languageTags("ZHTM", "ZHH")
+  of "tw":
+    languageTags("ZHT")
   else:
-    case region
-    of "hk":
-      languageTags("ZHH")
-    of "mo":
-      languageTags("ZHTM", "ZHH")
-    of "tw":
-      languageTags("ZHT")
-    else:
-      languageTags(if script == "hant": "ZHT" else: "ZHS")
+    languageTags("ZHT")
 
 func openTypeLanguageTags*(language: Language): LanguageTags =
   ## Returns candidates in order. A table without a matching language record
@@ -113,53 +114,50 @@ func openTypeLanguageTags*(language: Language): LanguageTags =
   if stop == 0:
     return
 
-  var primary = parts[0]
-  var first = 1
+  # Variants have defined priority even when several appear in one tag.
+  const variantTags = [
+    ("fonnapa", "APPH"), ("polyton", "PGR"), ("arevmda", "HYE"), ("provenc", "PRO"),
+    ("fonipa", "IPPH"), ("fonupa", "UPPH"), ("geok", "KGE"), ("syre", "SYRE"),
+    ("syrj", "SYRJ"), ("syrn", "SYRN"),
+  ]
+  if stop > 1:
+    for (variant, tag) in variantTags:
+      if variant in parts.toOpenArray(1, stop - 1):
+        return languageTags(tag)
+
+  let primary = parts[0]
+  var script, region: string
+  if stop > 1 and parts[1].len == 4:
+    script = parts[1]
+  for i in 1 ..< stop:
+    if parts[i].len == 2:
+      region = parts[i]
+      break
+
+  # Specific matches use the original primary subtag. The extended
+  # language subtag is the fallback when no specific rule matches.
+  case primary
+  of "zh", "cdo", "cjy", "cmn", "cnp", "cpx", "csp", "czh", "czo", "gan",
+      "hak", "hsn", "mnp", "nan", "wuu":
+    if script in ["hans", "hant"] or region in ["hk", "mo", "tw"]:
+      return chineseLanguageTags(script, region)
+  of "lzh", "yue":
+    if script == "hans":
+      return languageTags("ZHS")
+  of "ga":
+    if script == "latg":
+      return languageTags("IRT")
+  of "mnw":
+    if region == "th":
+      return languageTags("MONT")
+  of "ro":
+    if region == "md":
+      return languageTags("MOL", "ROM")
+  else:
+    discard
+
   if stop > 1 and primary.len in 2 .. 3 and parts[1].len == 3 and
       parts[1][0].isAlphaAscii() and parts[1][1].isAlphaAscii() and
       parts[1][2].isAlphaAscii():
-    primary = parts[1]
-    first = 2
-
-  var script, region: string
-  for i in first ..< stop:
-    let part = parts[i]
-    case part
-    of "fonnapa":
-      return languageTags("APPH")
-    of "polyton":
-      return languageTags("PGR")
-    of "arevmda":
-      return languageTags("HYE")
-    of "provenc":
-      return languageTags("PRO")
-    of "fonipa":
-      return languageTags("IPPH")
-    of "fonupa":
-      return languageTags("UPPH")
-    of "geok":
-      return languageTags("KGE")
-    of "syre":
-      return languageTags("SYRE")
-    of "syrj":
-      return languageTags("SYRJ")
-    of "syrn":
-      return languageTags("SYRN")
-    else:
-      if part.len == 4:
-        script = part
-      elif part.len == 2:
-        region = part
-
-  case primary
-  of "zh", "cdo", "cjy", "cmn", "cnp", "cpx", "csp", "czh", "czo", "gan",
-      "hak", "hsn", "lzh", "mnp", "nan", "wuu", "yue":
-    chineseLanguageTags(primary, script, region)
-  of "ga":
-    if script == "latg": languageTags("IRT") else: primaryLanguageTags(primary)
-  of "mnw":
-    if region == "th": languageTags("MONT") else: primaryLanguageTags(primary)
-  of "ro":
-    if region == "md": languageTags("MOL", "ROM") else: primaryLanguageTags(primary)
-  else:
-    primaryLanguageTags(primary)
+    return primaryLanguageTags(parts[1])
+  primaryLanguageTags(primary)

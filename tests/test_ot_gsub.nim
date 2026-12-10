@@ -2,6 +2,7 @@ import std/options
 import unittest
 
 import harfnim
+import harfnim/ot/language
 
 proc putU16(s: var seq[uint8], v: uint16) =
   s.add(uint8(v shr 8))
@@ -1066,3 +1067,18 @@ test "Language selection resolves ordered tags separately for GSUB and GPOS":
   check run("zh-Hans-MO") == (1u32, 600i32)
   check run("en") == (1u32, 600i32)
   check run("qaa") == (1u32, 600i32)
+
+test "Locale variants follow OpenType candidate priority":
+  proc tagsFor(language: string): LanguageTags =
+    openTypeLanguageTags(parseLanguage(language))
+
+  check tagsFor("zh-yue-Hans")[0] == tagFromStr("ZHH")
+  check tagsFor("zh-cmn-Hant")[0] == tagFromStr("ZHS")
+  check tagsFor("zh-cmn-Hant-HK")[0] == tagFromStr("ZHH")
+  check tagsFor("zh-MO")[0] == tagFromStr("ZHTM")
+  check tagsFor("zh-MO")[1] == tagFromStr("ZHH")
+  check tagsFor("en-fonipa-fonnapa")[0] == tagFromStr("APPH")
+  check tagsFor("en-Syre-fonipa")[0] == tagFromStr("IPPH")
+  check tagsFor("en-u-ca-gregory-fonipa")[0] == tagFromStr("ENG")
+  check tagsFor("en-x-hbotdflt")[0] == defaultLanguageTag()
+  check tagsFor("ro-MD")[1] == tagFromStr("ROM")
