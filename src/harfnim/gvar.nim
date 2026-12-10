@@ -55,9 +55,13 @@ proc noGvarContext*(): GvarContext =
   ## Returns the empty gvar context.
   GvarContext(table: GvarTable(ok: false), coords: @[])
 
+proc hasData*(table: GvarTable, coords: openArray[float32]): bool =
+  ## True when tuning data and coordinates are present.
+  table.ok and coords.len > 0 and table.axisCount > 0
+
 proc hasData*(c: GvarContext): bool =
   ## True when tuning data and coordinates are present.
-  c.table.ok and c.coords.len > 0 and c.table.axisCount > 0
+  c.table.hasData(c.coords)
 
 type
   Cursor = object
@@ -118,9 +122,9 @@ proc f2dot14(c: var Cursor): float64 =
   # Reads a 2.14 fixed point number.
   float64(c.i16()) / 16384.0
 
-proc parseGvar*(bytes: seq[uint8], off, len: int): GvarTable =
-  ## Parses the `gvar` header, shared tuples, and per-glyph offsets.
-  ## Malformed headers yield `ok == false` (contained).
+proc parseGvarHeader*(bytes: seq[uint8], off, len: int): GvarTable =
+  ## Parses the header, shared tuples, and per-glyph offsets.
+  ## Leaves the raw bytes with the caller. Malformed headers yield `ok == false`.
   result.ok = false
   if off < 0 or len < 20 or off + len > bytes.len:
     return
@@ -166,7 +170,13 @@ proc parseGvar*(bytes: seq[uint8], off, len: int): GvarTable =
     if offs[i] < offs[i - 1]:
       return
   result = GvarTable(ok: true, axisCount: axisCount, sharedTuples: shared,
-    glyphOffsets: offs, bytes: bytes, base: off, limit: off + len)
+    glyphOffsets: offs, base: off, limit: off + len)
+
+proc parseGvar*(bytes: seq[uint8], off, len: int): GvarTable =
+  ## Parses the gvar table and retains an owned copy of its input.
+  result = parseGvarHeader(bytes, off, len)
+  if result.ok:
+    result.bytes = bytes
 
 proc parsePoints(c: var Cursor, numPoints: int): tuple[ok: bool,
     points: seq[int]] =
@@ -305,16 +315,16 @@ proc iupAxis(x1, d1, x2, d2: float64, xs: openArray[float64]): seq[
     else:
       result[i] = dl + (x - lo) * scale
 
-proc applyGvarDeltas*(ctx: GvarContext, gid, numPoints: int,
+proc applyGvarDeltas*(g: GvarTable, bytes: seq[uint8],
+    coords: openArray[float32], gid, numPoints: int,
     ends: openArray[int], xs, ys: var seq[int32]): bool =
   ## Adds gvar deltas for `gid` to the flat outline points in place.
   ## Contours are delimited by `ends` (last index per contour) for IUP
   ## interpolation of untouched points. Returns false on malformed
   ## data, leaving `xs`/`ys` untouched; empty or missing variation
   ## data is a successful no-op.
-  if not ctx.hasData():
+  if not g.hasData(coords):
     return true
-  let g {.cursor.} = ctx.table
   if gid < 0 or gid >= g.glyphOffsets.len - 1:
     return true
   let off0 = g.glyphOffsets[gid]
@@ -323,7 +333,7 @@ proc applyGvarDeltas*(ctx: GvarContext, gid, numPoints: int,
     return true
   if off0 + 4 > off1 or off1 > g.limit:
     return false
-  var hdr = Cursor(bytes: g.bytes, pos: off0, limit: off1)
+  var hdr = Cursor(bytes: bytes, pos: off0, limit: off1)
   let rawCount = hdr.u16()
   let dataRel = int(hdr.u16())
   if hdr.failed or dataRel < 4 or dataRel > off1 - off0:
@@ -373,7 +383,7 @@ proc applyGvarDeltas*(ctx: GvarContext, gid, numPoints: int,
   var dataPos = off0 + dataRel
   var shared: seq[int] = @[]
   if sharedPts:
-    var data = Cursor(bytes: g.bytes, pos: dataPos, limit: off1)
+    var data = Cursor(bytes: bytes, pos: dataPos, limit: off1)
     let (ok, pts) = parsePoints(data, numPoints)
     if not ok:
       return false
@@ -385,7 +395,7 @@ proc applyGvarDeltas*(ctx: GvarContext, gid, numPoints: int,
     let next = dataPos + heads[t].size
     if next > off1:
       return false
-    var data = Cursor(bytes: g.bytes, pos: dataPos, limit: next)
+    var data = Cursor(bytes: bytes, pos: dataPos, limit: next)
     dataPos = next
     var points: seq[int]
     if heads[t].priv:
@@ -400,7 +410,7 @@ proc applyGvarDeltas*(ctx: GvarContext, gid, numPoints: int,
       for i in 0 ..< numPoints + 4:
         points[i] = i
     let scalar = tupleScalar(heads[t].peak, heads[t].start,
-      heads[t].finish, ctx.coords)
+      heads[t].finish, coords)
     let (okx, dxs) = parseDeltas(data, points.len)
     if not okx:
       return false
@@ -488,3 +498,9 @@ proc applyGvarDeltas*(ctx: GvarContext, gid, numPoints: int,
     xs[i] = int32(nx)
     ys[i] = int32(ny)
   true
+
+proc applyGvarDeltas*(ctx: GvarContext, gid, numPoints: int,
+    ends: openArray[int], xs, ys: var seq[int32]): bool =
+  ## Adds gvar deltas using the owning context's variation bytes.
+  applyGvarDeltas(ctx.table, ctx.table.bytes, ctx.coords, gid, numPoints,
+    ends, xs, ys)
