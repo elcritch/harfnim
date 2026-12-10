@@ -42,8 +42,8 @@ const NoVariationIndex* = 0xFFFFFFFFu32
 type
   Cursor = object
     # Bounded variation store cursor.
-    bytes: seq[uint8]
-    # Input bytes.
+    bytes {.cursor.}: seq[uint8]
+    # Borrows input bytes for the duration of a parse.
     pos: int
     # Read offset.
     limit: int

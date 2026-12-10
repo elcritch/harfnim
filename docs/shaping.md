@@ -4,17 +4,22 @@
 
 `src/harfnim/shape.nim` owns orchestration:
 
-* `ShapePlan`: `scriptTag`, `langTag`, `features`.
+* `ShapePlan`: substitution script and language tags, requested features,
+  and the independently selected positioning tags when they differ.
 * `newShapePlan(scriptTag, langTag, features)`: copies features into
   a preallocated seq.
 * `shapePlan(font, buf, features)`: guesses segment properties, then
-  builds a plan.
+  builds a plan from the font and buffer.
 * `shapeWithPlan(font, buf, plan)`: runs the full pipeline.
 * `shape(font, buf, features = [])`: plans and shapes in one call.
 
-`scriptTagForBuffer` lowercases the ISO 15924 script tag; full HarfBuzz
-script mapping is still TODO. `langTagForBuffer` always returns the
-default language system.
+Shaping maps the buffer's BCP 47 language to ordered OpenType language tags.
+GSUB and GPOS each use the first candidate available for their selected
+script, then fall back to that script's default language system. This
+lets fonts choose local forms through `locl` and language-specific
+positioning through features such as `kern`. For example, `zh-MO`
+prefers `ZHTM` before `ZHH`. An explicit `newShapePlan` uses its
+supplied tags for both layout tables.
 
 ## Feature model
 

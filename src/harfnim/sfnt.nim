@@ -99,6 +99,8 @@ type
     ## GDEF item variation store.
     locaCache*: LocaCache
     ## Lazily parsed loca offsets.
+    gvarHeader: Option[GvarTable]
+    ## Location-independent metadata. The face owns the variation bytes.
 
   LocaCache* = ref object
     ## Lazily parsed `loca` offsets. Created once per parsed font and
@@ -525,7 +527,7 @@ proc applyAvarMap*(segments: seq[AvarSegment], v: float32): float32 =
       return t0 + t * (t1 - t0)
   segments[^1].toV
 
-proc parseFontData(bytes: seq[uint8], faceIndex: int): SfntFont =
+proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
   # Parses one face from raw bytes, handling TTC collections.
   if bytes.len < 12:
     raise newException(FontError, "font too small for offset table")
@@ -552,7 +554,6 @@ proc parseFontData(bytes: seq[uint8], faceIndex: int): SfntFont =
       raise newException(FontError, "table out of bounds")
     tables.add(TableEntry(tag: tag, offset: off, length: len))
   new(result)
-  result.bytes = bytes
   result.tables = tables
   result.locaCache = LocaCache()
   result.cmapOffset = -1
@@ -647,6 +648,10 @@ proc parseFontData(bytes: seq[uint8], faceIndex: int): SfntFont =
     if varStoreOff != 0:
       result.gdefVarStore = parseItemVariationStore(bytes,
         gdef.offset + varStoreOff, gdef.len - varStoreOff)
+  let gvar = result.tableData(TagGvar)
+  if gvar.ok:
+    result.gvarHeader = some(parseGvarHeader(bytes, gvar.offset, gvar.len))
+  result.bytes = move(bytes)
 
 proc parseFont*(data: openArray[uint8], faceIndex: int = 0): SfntFont =
   ## Parses a font from bytes, selecting a collection face by index.
@@ -1037,18 +1042,6 @@ proc hasGvar*(f: SfntFont): bool =
   ## True when the font holds a gvar table.
   f.tableData(TagGvar).ok
 
-proc gvarContextFor(f: SfntFont, coords: seq[float32]): GvarContext =
-  # Builds the gvar tuning context for normalized coordinates.
-  if coords.len == 0:
-    return noGvarContext()
-  let t = f.tableData(TagGvar)
-  if not t.ok:
-    return noGvarContext()
-  let gt = parseGvar(f.bytes, t.offset, t.len)
-  if not gt.ok:
-    return noGvarContext()
-  GvarContext(table: gt, coords: coords)
-
 proc rawGlyphContours*(f: SfntFont, gid: uint32,
     coords: seq[float32] = @[]): Option[seq[TTContour]] =
   ## File point numbering for `gid` (no implicit-midpoint
@@ -1064,20 +1057,27 @@ proc rawGlyphContours*(f: SfntFont, gid: uint32,
   proc at(id: uint32): tuple[ok: bool, off: int,
       len: int] {.closure.} =
     cache.glyphDataRange(id)
-  decodeGlyphOutlines(f.bytes, off, len, at, 0, gid,
-    f.gvarContextFor(coords))
+  if coords.len > 0:
+    if f.gvarHeader.isSome:
+      return decodeGlyphOutlines(f.bytes, off, len, at, 0, gid,
+        f.gvarHeader.get, f.bytes, coords)
+    # A caller can create an SfntFont directly without parseFont.
+    let gvar = f.tableData(TagGvar)
+    if gvar.ok:
+      let header = parseGvarHeader(f.bytes, gvar.offset, gvar.len)
+      return decodeGlyphOutlines(f.bytes, off, len, at, 0, gid,
+        header, f.bytes, coords)
+  decodeGlyphOutlines(f.bytes, off, len, at, 0, gid)
 
 proc drawGlyf(f: SfntFont, gid: uint32,
     cb: proc(op: DrawOp) {.closure.},
     coords: seq[float32] = @[]): bool =
   # Emits a TrueType outline with variation tuning.
-  let cache = f.glyphOffsetCache()
-  let (ok, off, len) = cache.glyphDataRange(gid)
-  if not ok or len < 10:
+  let contours = f.rawGlyphContours(gid, coords)
+  if contours.isNone or contours.get.len == 0:
     return false
-  proc at(id: uint32): tuple[ok: bool, off: int, len: int] {.closure.} =
-    cache.glyphDataRange(id)
-  drawGlyfGlyph(f.bytes, off, len, at, cb, gid, f.gvarContextFor(coords))
+  emitContours(contours.get, cb)
+  true
 
 proc drawCff(f: SfntFont, gid: uint32,
     cb: proc(op: DrawOp) {.closure.},

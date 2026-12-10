@@ -2,6 +2,7 @@ import std/options
 import unittest
 
 import harfnim
+import harfnim/ot/language
 
 proc putU16(s: var seq[uint8], v: uint16) =
   s.add(uint8(v shr 8))
@@ -95,7 +96,7 @@ proc buildGsubSingle(feature: string, covGlyphs: seq[uint16],
   doAssert result.len == 64 + covSize + subSize - 8
 
 proc buildFont(gsub: seq[uint8], withGsub: bool = true,
-    cmap: seq[uint8] = @[]): seq[uint8] =
+    cmap: seq[uint8] = @[], gpos: seq[uint8] = @[]): seq[uint8] =
   let cmapData = if cmap.len == 0: buildCmapSingle() else: cmap
   var head = newSeq[uint8]()
   head.putU32(0x00010000u32)
@@ -137,6 +138,8 @@ proc buildFont(gsub: seq[uint8], withGsub: bool = true,
   ]
   if withGsub:
     tables.add(("GSUB", gsub))
+  if gpos.len > 0:
+    tables.add(("GPOS", gpos))
   result = @[]
   result.putU32(0x00010000u32)
   result.putU16(uint16(tables.len))
@@ -998,3 +1001,84 @@ test "unreadable lookup is skipped, rest of table survives":
 test "font without gsub parses to none":
   let f = parseFont(buildFont(@[], false))
   check parseGsub(f).isNone
+
+proc oneLanguageLookup(script, language, feature: string,
+    subtable: seq[uint8]): seq[uint8] =
+  # A single type-1 lookup associated only with the named language system.
+  result.putU32(0x00010000u32)
+  result.putU16(10)
+  result.putU16(36)
+  result.putU16(50)
+  result.putU16(1)
+  result.putTag(script)
+  result.putU16(8)
+  result.putU16(0) # No default language system.
+  result.putU16(1)
+  result.putTag(language)
+  result.putU16(10)
+  result.putU16(0)
+  result.putU16(0xFFFF)
+  result.putU16(1)
+  result.putU16(0)
+  result.putU16(1)
+  result.putTag(feature)
+  result.putU16(8)
+  result.putU16(0)
+  result.putU16(1)
+  result.putU16(0)
+  result.putU16(1)
+  result.putU16(4)
+  result.putU16(1)
+  result.putU16(0)
+  result.putU16(1)
+  result.putU16(8)
+  result.add(subtable)
+
+test "Language selection resolves ordered tags separately for GSUB and GPOS":
+  let gsub = oneLanguageLookup("latn", "ZHTM", "locl", singleSubstBytes(1, 3))
+  var singlePos: seq[uint8]
+  singlePos.putU16(1) # Format 1.
+  singlePos.putU16(8) # Coverage offset.
+  singlePos.putU16(4) # xAdvance.
+  singlePos.putI16(-30)
+  singlePos.add(coverageBytes(@[3u16]))
+  let gpos = oneLanguageLookup("DFLT", "ZHH ", "kern", singlePos)
+  let sf = newShaperFont(parseFont(buildFont(gsub, gpos = gpos)))
+  let features = withDefaultFeatures([])
+  proc run(language: string, explicit: bool = false,
+      prebuilt: bool = false): tuple[glyph: uint32, advance: int32] =
+    var buf = newBuffer()
+    buf.pushStr("A")
+    buf.language = some(parseLanguage(language))
+    if explicit:
+      let plan = newShapePlan(tagFromStr("latn"), tagFromStr("ZHTM"), features)
+      sf.shapeWithPlan(buf, plan)
+    elif prebuilt:
+      let plan = sf.shapePlan(buf, features)
+      sf.shapeWithPlan(buf, plan)
+    else:
+      sf.shape(buf, features)
+    (buf.info[0].glyphId, buf.pos[0].xAdvance)
+
+  check run("zh-MO") == (3u32, 570i32)
+  check run("ZH_Hant_MO", prebuilt = true) == (3u32, 570i32)
+  check run("zh-MO", explicit = true) == (3u32, 600i32)
+  check run("zh-MO-x-hbotZHTM") == (3u32, 600i32)
+  check run("zh-Hans-MO") == (1u32, 600i32)
+  check run("en") == (1u32, 600i32)
+  check run("qaa") == (1u32, 600i32)
+
+test "Locale variants follow OpenType candidate priority":
+  proc tagsFor(language: string): LanguageTags =
+    openTypeLanguageTags(parseLanguage(language))
+
+  check tagsFor("zh-yue-Hans")[0] == tagFromStr("ZHH")
+  check tagsFor("zh-cmn-Hant")[0] == tagFromStr("ZHS")
+  check tagsFor("zh-cmn-Hant-HK")[0] == tagFromStr("ZHH")
+  check tagsFor("zh-MO")[0] == tagFromStr("ZHTM")
+  check tagsFor("zh-MO")[1] == tagFromStr("ZHH")
+  check tagsFor("en-fonipa-fonnapa")[0] == tagFromStr("APPH")
+  check tagsFor("en-Syre-fonipa")[0] == tagFromStr("IPPH")
+  check tagsFor("en-u-ca-gregory-fonipa")[0] == tagFromStr("ENG")
+  check tagsFor("en-x-hbotdflt")[0] == defaultLanguageTag()
+  check tagsFor("ro-MD")[1] == tagFromStr("ROM")
