@@ -2,6 +2,13 @@ import std/strutils
 import ./tag
 
 type
+  DefaultFeature* = enum
+    ## Built-in features in their default shaping order.
+    dfAbvm = "abvm", dfBlwm = "blwm", dfCalt = "calt", dfCcmp = "ccmp",
+    dfClig = "clig", dfCurs = "curs", dfDist = "dist", dfKern = "kern",
+    dfLiga = "liga", dfLocl = "locl", dfMark = "mark", dfMkmk = "mkmk",
+    dfRlig = "rlig", dfRclt = "rclt"
+
   Feature* = object
     ## OpenType feature request over a cluster range.
     tag*: Tag
@@ -14,6 +21,10 @@ type
     ## One past the last cluster the feature applies to.
 
 const
+  DefaultFeatureTags* = block:
+    var tags: array[DefaultFeature, Tag]
+    for f in DefaultFeature: tags[f] = tagFromStr($f)
+    tags
   GlobalStart* = 0u32
     ## Cluster range start covering the whole buffer.
   GlobalEnd* = high(uint32)
@@ -30,17 +41,12 @@ proc globalFeature*(t: Tag, value: uint32 = 1): Feature =
 proc withDefaultFeatures*(features: openArray[Feature]): seq[Feature] =
   ## Adds the standard shaping defaults for tags absent from `features`.
   ## Explicit settings, including disables, take precedence over defaults.
-  const defaults = [
-    "abvm", "blwm", "calt", "ccmp", "clig", "curs", "dist", "kern", "liga",
-    "locl", "mark", "mkmk", "rlig", "rclt",
-  ]
-  result = newSeqOfCap[Feature](features.len + defaults.len)
+  result = newSeqOfCap[Feature](features.len + DefaultFeatureTags.len)
   var mentioned = newSeqOfCap[Tag](features.len)
   for feature in features:
     result.add feature
     mentioned.add feature.tag
-  for name in defaults:
-    let tag = tagFromStr(name)
+  for tag in DefaultFeatureTags:
     if tag notin mentioned:
       result.add globalFeature(tag)
 

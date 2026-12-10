@@ -134,6 +134,13 @@ type
   PosLookupEntry* = tuple[kind: GposLookupKind, index: int]
     ## Subtable reference in application order.
 
+  PosInputFilter* = object
+    ## First-glyph coverage of one parsed lookup. A default value accepts all.
+    built: bool
+    first, last: uint32
+    digest: GlyphDigest
+    bits: seq[uint64]
+
   MarkSub* = object
     ## Mark-to-base / mark-to-mark shared layout: mark coverage drives the
     ## index, base coverage selects the attachment target.
@@ -228,8 +235,81 @@ type
     ## Per lookup table offsets.
     parsed*: seq[bool]
     ## Per lookup parse state.
+    inputFilters: seq[PosInputFilter]
+    ## Owned by the lazy font-backed cache. Standalone lookup values are editable.
 
 const TagGpos = 0x47504F53u32
+
+iterator firstCoverages(lookup: PosLookup): lent Coverage =
+  for e in lookup.order:
+    case e.kind
+    of pkSingle: yield lookup.singlePos[e.index].coverage
+    of pkPair: yield lookup.pairPos[e.index].coverage
+    of pkCursive: yield lookup.cursivePos[e.index].coverage
+    of pkMarkBase: yield lookup.markBasePos[e.index].markCoverage
+    of pkMarkLig: yield lookup.markLigPos[e.index].markCoverage
+    of pkMarkMark: yield lookup.markMarkPos[e.index].markCoverage
+    of pkContext:
+      template sub: untyped = lookup.contextPos[e.index]
+      if sub.format in [3'u16, 6'u16]:
+        if sub.coverages.len > 0: yield sub.coverages[0]
+      else:
+        yield sub.coverage
+    of pkChain:
+      template sub: untyped = lookup.chainPos[e.index]
+      if sub.format == 3:
+        if sub.inputCoverages.len > 0: yield sub.inputCoverages[0]
+      else:
+        yield sub.coverage
+    of pkOther: discard
+
+iterator inputRanges(lookup: PosLookup): tuple[first, last: uint32] =
+  for coverage in lookup.firstCoverages:
+    if coverage.present:
+      for gid in coverage.glyphs:
+        yield (gid, gid)
+      for r in coverage.ranges:
+        if r.first <= r.last: yield (r.first, r.last)
+
+func buildInputFilter(lookup: PosLookup): PosInputFilter =
+  result.built = true
+  result.first = high(uint32)
+  var count = 0'u64
+  for first, last in lookup.inputRanges:
+    result.first = min(result.first, first)
+    result.last = max(result.last, last)
+    count += uint64(last) - first + 1
+    result.digest.addGlyphRange(first, last)
+  if count == 0: return
+  let span = uint64(result.last) - result.first + 1
+  # Cap exact sets at 512 bytes per lookup and one byte per covered glyph
+  # (rounded up to a word). Wide, sparse coverages retain their ranges.
+  if span > 4096 or span > max(64'u64, count * 8): return
+  result.bits = newSeq[uint64](int((span + 63) div 64))
+  for first, last in lookup.inputRanges:
+    let lo = first - result.first
+    let hi = last - result.first
+    for word in lo shr 6 .. hi shr 6:
+      var bits = high(uint64)
+      if word == lo shr 6: bits = bits shl (lo and 63)
+      if word == hi shr 6: bits = bits and (high(uint64) shr (63 - (hi and 63)))
+      result.bits[word] = result.bits[word] or bits
+
+let unfiltered = PosInputFilter()
+
+proc cachedInputFilter*(gpos: GposData, idx: int): lent PosInputFilter =
+  if idx >= 0 and idx < gpos.inputFilters.len: return gpos.inputFilters[idx]
+  unfiltered
+
+func mayCover*(filter: PosInputFilter, gid: uint32): bool {.inline.} =
+  if not filter.built: return true
+  if gid < filter.first or gid > filter.last: return false
+  if filter.bits.len == 0: return true
+  let offset = gid - filter.first
+  (filter.bits[offset shr 6] and (1'u64 shl (offset and 63))) != 0
+
+func mayCover*(filter: PosInputFilter, glyphs: GlyphDigest): bool {.inline.} =
+  not filter.built or filter.digest.mayIntersect(glyphs)
 
 proc valueRecordLen*(format: uint16): int =
   ## Counts value bytes for a value format.
@@ -1075,12 +1155,14 @@ proc gposLookup*(gpos: GposData, idx: int): lent PosLookup =
   ## Borrows a lookup from the fixed-size cache, parsing it on first use.
   if gpos.offsets.len == 0 or gpos.parsed[idx]:
     return gpos.lookups[idx]
-  let lk =
+  var lk =
     try:
       parsePosLookup(gpos.font.bytes, gpos.lookupBase, gpos.offsets[idx])
     except FontError:
       emptyPosLookup()
-  gpos.lookups[idx] = lk
+  if idx < gpos.inputFilters.len:
+    gpos.inputFilters[idx] = buildInputFilter(lk)
+  gpos.lookups[idx] = move(lk)
   gpos.parsed[idx] = true
   gpos.lookups[idx]
 
@@ -1135,6 +1217,7 @@ proc parseGpos*(f: SfntFont): Option[GposData] =
       lookups[i] = emptyPosLookup()
       parsed[i] = false
     some(GposData(scripts: scripts, features: features, lookups: lookups,
-      font: f, lookupBase: lookupBase, offsets: offsets, parsed: parsed))
+      font: f, lookupBase: lookupBase, offsets: offsets, parsed: parsed,
+      inputFilters: newSeq[PosInputFilter](lookupCount)))
   except FontError:
     none(GposData)

@@ -129,10 +129,6 @@ proc applyReverseSubst(buf: var Buffer, sub: ReverseChainSubst,
   props, lookupMask: uint32, perSyllable: bool = false): bool
 proc applyLookupBackward*(buf: var Buffer, gsub: GsubData, lookup: Lookup,
   mask: uint32, perSyllable: bool = false): bool
-proc applyPosLookup*(buf: var Buffer, gpos: GposData, lookup: PosLookup,
-  mask: uint32, scale: Scale,
-  nestingLeft: int = MaxNestingLevel, store: VarStore = VarStore(),
-  coords: seq[float32] = @[]): bool
 proc applyNestedPosAt(buf: var Buffer, gpos: GposData, lookupIndex: int,
   parentMask: uint32, scale: Scale, nestingLeft: int, store: VarStore,
   coords: seq[float32]): bool
@@ -769,31 +765,34 @@ proc applyLookup*(buf: var Buffer, gsub: GsubData, lookup: Lookup,
     else:
       buf.nextGlyph()
 
+proc applySubstLookup*(buf: var Buffer, gsub: GsubData, li: uint16,
+    mask: uint32, perSyllable: bool) =
+  if int(li) >= gsubLookupCount(gsub):
+    return
+  let lookup {.cursor.} = gsubLookup(gsub, int(li))
+  if lookup.order.len == 0:
+    return
+  if lookup.isReverse:
+    # In-place backward substitution, no output buffer.
+    if buf.haveOutput:
+      discard buf.sync()
+    if buf.isEmpty():
+      return
+    buf.idx = buf.len - 1
+    discard applyLookupBackward(buf, gsub, lookup, mask, perSyllable)
+  else:
+    buf.clearOutput()
+    buf.idx = 0
+    discard applyLookup(buf, gsub, lookup, mask, MaxNestingLevel,
+      perSyllable)
+    discard buf.sync()
+
 proc applySubstLookups*(buf: var Buffer, gsub: GsubData,
     lookupIndices: openArray[uint16], mask: uint32,
     perSyllable: bool = false) =
-  if buf.isEmpty() or mask == 0u32:
-    return
+  if buf.isEmpty() or mask == 0: return
   for li in lookupIndices:
-    if int(li) >= gsubLookupCount(gsub):
-      continue
-    let lookup {.cursor.} = gsubLookup(gsub, int(li))
-    if lookup.order.len == 0:
-      continue
-    if lookup.isReverse:
-      # In-place backward substitution, no output buffer.
-      if buf.haveOutput:
-        discard buf.sync()
-      if buf.isEmpty():
-        continue
-      buf.idx = buf.len - 1
-      discard applyLookupBackward(buf, gsub, lookup, mask, perSyllable)
-    else:
-      buf.clearOutput()
-      buf.idx = 0
-      discard applyLookup(buf, gsub, lookup, mask, MaxNestingLevel,
-        perSyllable)
-      discard buf.sync()
+    buf.applySubstLookup(gsub, li, mask, perSyllable)
 
 # --------------------------------------------------------------------------
 # GPOS positioning (mirrors harfrust ot/lookup/gpos.rs, static fonts only)
@@ -819,51 +818,6 @@ proc lookupProps*(lookup: PosLookup): uint32 =
   if (lookup.lookupFlag and LookupUseMarkFilteringSet) != 0u16:
     props = props or (uint32(lookup.markFilteringSet) shl 16)
   props
-
-proc posLookupCovers(lookup: PosLookup, gid: uint32): bool =
-  # True when any positioning subtable covers the glyph.
-  for e in lookup.order:
-    case e.kind
-    of pkSingle:
-      if lookup.singlePos[e.index].coverage.covers(gid):
-        return true
-    of pkPair:
-      if lookup.pairPos[e.index].coverage.covers(gid):
-        return true
-    of pkCursive:
-      if lookup.cursivePos[e.index].coverage.covers(gid):
-        return true
-    of pkMarkBase:
-      if lookup.markBasePos[e.index].markCoverage.covers(gid):
-        return true
-    of pkMarkMark:
-      if lookup.markMarkPos[e.index].markCoverage.covers(gid):
-        return true
-    of pkMarkLig:
-      if lookup.markLigPos[e.index].markCoverage.covers(gid):
-        return true
-    of pkContext:
-      let sub {.cursor.} = lookup.contextPos[e.index]
-      if sub.format == 1u16 or sub.format == 2u16 or sub.format == 4u16 or
-          sub.format == 5u16:
-        if sub.coverage.covers(gid):
-          return true
-      elif sub.format == 3u16 or sub.format == 6u16:
-        if sub.coverages.len > 0 and sub.coverages[0].covers(gid):
-          return true
-    of pkChain:
-      let sub {.cursor.} = lookup.chainPos[e.index]
-      if sub.format == 1u16 or sub.format == 2u16 or sub.format == 4u16 or
-          sub.format == 5u16:
-        if sub.coverage.covers(gid):
-          return true
-      elif sub.format == 3u16:
-        if sub.inputCoverages.len > 0 and
-            sub.inputCoverages[0].covers(gid):
-          return true
-    of pkOther:
-      discard
-  false
 
 proc applyValueRecord(buf: var Buffer, posIdx: int, value: ValueRecord,
     scale: Scale, isHorizontal: bool, store: VarStore,
@@ -912,7 +866,7 @@ proc applyValueRecord(buf: var Buffer, posIdx: int, value: ValueRecord,
         saturatingSubI32(buf.pos[posIdx].yAdvance, scale.scaleY(d))
     result = true
 
-proc findSecondGlyph(buf: Buffer, props, mask: uint32): Option[int] =
+proc findSecondGlyph(buf: Buffer, props, mask: uint32): int =
   # Finds the pair second glyph, enforcing its feature mask.
   var j = buf.idx + 1
   while j < buf.len and j < buf.info.len:
@@ -921,9 +875,9 @@ proc findSecondGlyph(buf: Buffer, props, mask: uint32): Option[int] =
       inc j
       continue
     if (g.mask and mask) == 0u32:
-      return none(int)
-    return some(j)
-  none(int)
+      return -1
+    return j
+  -1
 
 proc applySinglePos(buf: var Buffer, sub: SinglePos, scale: Scale,
     isHorizontal: bool, store: VarStore, coords: seq[float32]): bool =
@@ -955,21 +909,23 @@ proc applyPairValues(
       buf.unsafeToBreakRange(some(first), some(second + 1))
     buf.idx = second
 
-proc applyPairPos(buf: var Buffer, sub: PairPos, props, mask: uint32,
-    scale: Scale, isHorizontal: bool, store: VarStore,
-    coords: seq[float32]): bool =
+const UnsearchedSecond = -2
+
+proc applyPairPos(buf: var Buffer, sub: PairPos, secondIdx: var int,
+    props, mask: uint32, scale: Scale, isHorizontal: bool,
+    store: VarStore, coords: seq[float32]): bool =
   if buf.idx < 0 or buf.idx >= buf.len or buf.idx >= buf.info.len:
     return false
   let first = buf.info[buf.idx].glyphId
-  if sub.coverage.coverageIndexRaw(first) < 0:
+  let covIdx = sub.coverage.coverageIndexRaw(first)
+  if covIdx < 0:
     return false
-  let secondOpt = findSecondGlyph(buf, props, mask)
-  if secondOpt.isNone:
+  if secondIdx == UnsearchedSecond:
+    secondIdx = findSecondGlyph(buf, props, mask)
+  if secondIdx < 0:
     return false
-  let secondIdx = secondOpt.get
   let second = buf.info[secondIdx].glyphId
   if sub.format == 1u16 or sub.format == 3u16:
-    let covIdx = sub.coverage.coverageIndexRaw(first)
     if covIdx >= sub.pairSets.len:
       return false
     let set {.cursor.} = sub.pairSets[covIdx]
@@ -994,6 +950,31 @@ proc applyPairPos(buf: var Buffer, sub: PairPos, props, mask: uint32,
   else:
     false
 
+proc applyPairLookup(buf: var Buffer, lookup: PosLookup, filter: PosInputFilter,
+    props, mask: uint32,
+    scale: Scale, isHorizontal: bool, store: VarStore, coords: seq[float32],
+    single: static bool): bool =
+  let limit = min(buf.len, buf.info.len)
+  while buf.successful and buf.idx < limit:
+    let glyph = buf.info[buf.idx]
+    var applied = false
+    if (glyph.mask and mask) != 0 and filter.mayCover(glyph.glyphId) and
+        checkGlyphProperty(glyph, props):
+      # All subtables of a lookup use the same flags and feature mask.
+      var second = UnsearchedSecond
+      when single:
+        applied = applyPairPos(buf, lookup.pairPos[lookup.order[0].index],
+          second, props, mask, scale, isHorizontal, store, coords)
+      else:
+        for entry in lookup.order:
+          if applyPairPos(buf, lookup.pairPos[entry.index], second, props,
+              mask, scale, isHorizontal, store, coords):
+            applied = true
+            break
+    if applied:
+      result = true
+    else:
+      inc buf.idx
 
 const
   AttachMark* = 1u8
@@ -1449,6 +1430,51 @@ proc applyPosRecords(buf: var Buffer, gpos: GposData,
     return false
   buf.successful
 
+proc applyPosAt(buf: var Buffer, gpos: GposData, lookup: PosLookup,
+    props, mask: uint32, scale: Scale, isHorizontal: bool, nestingLeft: int,
+    store: VarStore, coords: seq[float32]): bool =
+  var second = UnsearchedSecond
+  for e in lookup.order:
+    case e.kind
+    of pkSingle:
+      if applySinglePos(buf, lookup.singlePos[e.index], scale,
+          isHorizontal, store, coords):
+        return true
+    of pkPair:
+      if applyPairPos(buf, lookup.pairPos[e.index], second, props,
+          mask, scale, isHorizontal, store, coords):
+        return true
+      continue
+    of pkMarkBase:
+      if applyMarkBase(buf, lookup.markBasePos[e.index], props,
+          mask, scale):
+        return true
+    of pkMarkMark:
+      if applyMarkMark(buf, lookup.markMarkPos[e.index], props,
+          mask, scale):
+        return true
+    of pkMarkLig:
+      if applyMarkLig(buf, lookup.markLigPos[e.index], props,
+          mask, scale):
+        return true
+    of pkCursive:
+      if applyCursive(buf, lookup.cursivePos[e.index], props, scale,
+          lookup.lookupFlag):
+        return true
+    of pkContext:
+      if applyPosContextSubst(buf, gpos, lookup.contextPos[e.index],
+          props, mask, scale, nestingLeft, store, coords):
+        return true
+    of pkChain:
+      if applyPosChainSubst(buf, gpos, lookup.chainPos[e.index],
+          props, mask, scale, nestingLeft, store, coords):
+        return true
+    of pkOther:
+      continue
+    # A contextual subtable can move the cursor before it fails.
+    second = UnsearchedSecond
+  false
+
 proc applyNestedPosAt(buf: var Buffer, gpos: GposData, lookupIndex: int,
     parentMask: uint32, scale: Scale, nestingLeft: int, store: VarStore,
     coords: seq[float32]): bool =
@@ -1462,45 +1488,8 @@ proc applyNestedPosAt(buf: var Buffer, gpos: GposData, lookupIndex: int,
   let lookup {.cursor.} = gposLookup(gpos, lookupIndex)
   if lookup.order.len == 0:
     return false
-  let nestedProps = lookup.lookupProps()
-  let isHorizontal = buf.direction.isHorizontal()
-  for e in lookup.order:
-    case e.kind
-    of pkSingle:
-      if applySinglePos(buf, lookup.singlePos[e.index], scale,
-          isHorizontal, store, coords):
-        return true
-    of pkPair:
-      if applyPairPos(buf, lookup.pairPos[e.index], nestedProps,
-          parentMask, scale, isHorizontal, store, coords):
-        return true
-    of pkMarkBase:
-      if applyMarkBase(buf, lookup.markBasePos[e.index], nestedProps,
-          parentMask, scale):
-        return true
-    of pkMarkMark:
-      if applyMarkMark(buf, lookup.markMarkPos[e.index], nestedProps,
-          parentMask, scale):
-        return true
-    of pkMarkLig:
-      if applyMarkLig(buf, lookup.markLigPos[e.index], nestedProps,
-          parentMask, scale):
-        return true
-    of pkCursive:
-      if applyCursive(buf, lookup.cursivePos[e.index], nestedProps, scale,
-          lookup.lookupFlag):
-        return true
-    of pkContext:
-      if applyPosContextSubst(buf, gpos, lookup.contextPos[e.index],
-          nestedProps, parentMask, scale, nestingLeft, store, coords):
-        return true
-    of pkChain:
-      if applyPosChainSubst(buf, gpos, lookup.chainPos[e.index],
-          nestedProps, parentMask, scale, nestingLeft, store, coords):
-        return true
-    of pkOther:
-      continue
-  false
+  applyPosAt(buf, gpos, lookup, lookup.lookupProps(), parentMask, scale,
+    buf.direction.isHorizontal(), nestingLeft, store, coords)
 
 proc applyPosContextSubst(buf: var Buffer, gpos: GposData,
     sub: ContextSubst, props, lookupMask: uint32, scale: Scale,
@@ -1650,10 +1639,9 @@ proc applyPosChainSubst(buf: var Buffer, gpos: GposData,
   else:
     false
 
-proc applyPosLookup*(buf: var Buffer, gpos: GposData, lookup: PosLookup,
-    mask: uint32, scale: Scale,
-    nestingLeft: int = MaxNestingLevel, store: VarStore = VarStore(),
-    coords: seq[float32] = @[]): bool =
+proc applyPosLookupFiltered(buf: var Buffer, gpos: GposData, lookup: PosLookup,
+    filter: PosInputFilter, mask: uint32, scale: Scale, nestingLeft: int,
+    store: VarStore, coords: seq[float32]): bool =
   if lookup.order.len == 0:
     return false
   if buf.haveOutput:
@@ -1662,71 +1650,49 @@ proc applyPosLookup*(buf: var Buffer, gpos: GposData, lookup: PosLookup,
     buf.clearPositions()
   let props = lookup.lookupProps()
   let isHorizontal = buf.direction.isHorizontal()
+  if lookup.order[0].kind == pkPair:
+    if lookup.order.len == 1:
+      return applyPairLookup(buf, lookup, filter, props, mask, scale, isHorizontal,
+        store, coords, true)
+    block checkPairs:
+      for entry in lookup.order:
+        if entry.kind != pkPair:
+          break checkPairs
+      return applyPairLookup(buf, lookup, filter, props, mask, scale, isHorizontal,
+        store, coords, false)
   while buf.successful:
     var j = buf.idx
     while j < buf.len and j < buf.info.len:
       let g = buf.info[j]
-      if (g.mask and mask) != 0u32 and checkGlyphProperty(g, props) and
-          posLookupCovers(lookup, g.glyphId):
+      if (g.mask and mask) != 0u32 and filter.mayCover(g.glyphId) and
+          checkGlyphProperty(g, props):
         break
       inc j
     if j > buf.idx:
       buf.nextGlyphs(j - buf.idx)
     if buf.idx >= buf.len or buf.idx >= buf.info.len:
       break
-    var done = false
-    for e in lookup.order:
-      case e.kind
-      of pkSingle:
-        if applySinglePos(buf, lookup.singlePos[e.index], scale,
-            isHorizontal, store, coords):
-          done = true
-          break
-      of pkPair:
-        if applyPairPos(buf, lookup.pairPos[e.index], props, mask, scale,
-            isHorizontal, store, coords):
-          done = true
-          break
-      of pkMarkBase:
-        if applyMarkBase(buf, lookup.markBasePos[e.index], props, mask,
-            scale):
-          done = true
-          break
-      of pkMarkMark:
-        if applyMarkMark(buf, lookup.markMarkPos[e.index], props, mask,
-            scale):
-          done = true
-          break
-      of pkMarkLig:
-        if applyMarkLig(buf, lookup.markLigPos[e.index], props, mask,
-            scale):
-          done = true
-          break
-      of pkCursive:
-        if applyCursive(buf, lookup.cursivePos[e.index], props, scale,
-            lookup.lookupFlag):
-          done = true
-          break
-      of pkContext:
-        if applyPosContextSubst(buf, gpos, lookup.contextPos[e.index],
-            props, mask, scale, nestingLeft, store, coords):
-          done = true
-          break
-      of pkChain:
-        if applyPosChainSubst(buf, gpos, lookup.chainPos[e.index],
-            props, mask, scale, nestingLeft, store, coords):
-          done = true
-          break
-      of pkOther:
-        continue
-    if done:
+    if applyPosAt(buf, gpos, lookup, props, mask, scale, isHorizontal,
+        nestingLeft, store, coords):
       result = true
     else:
       buf.nextGlyph()
 
+proc applyPosLookup*(buf: var Buffer, gpos: GposData, lookup: PosLookup,
+    mask: uint32, scale: Scale, nestingLeft: int = MaxNestingLevel,
+    store: VarStore = VarStore(), coords: seq[float32] = @[]): bool =
+  # Explicit lookup values may have been constructed or edited by the caller.
+  applyPosLookupFiltered(buf, gpos, lookup, PosInputFilter(), mask, scale,
+    nestingLeft, store, coords)
+
+proc positionGlyphs*(buf: Buffer): GlyphDigest =
+  ## GPOS changes positions and flags, so this summary covers the whole stage.
+  for i in 0 ..< min(buf.len, buf.info.len):
+    result.addGlyph(buf.info[i].glyphId)
+
 proc applyPosLookups*(buf: var Buffer, gpos: GposData,
     lookupIndices: openArray[uint16], mask: uint32, scale: Scale,
-    store: VarStore = VarStore(), coords: seq[float32] = @[]) =
+    glyphs: GlyphDigest, store: VarStore, coords: seq[float32]) =
   if buf.isEmpty() or mask == 0u32:
     return
   if not buf.havePositions:
@@ -1738,8 +1704,21 @@ proc applyPosLookups*(buf: var Buffer, gpos: GposData,
     if lookup.order.len == 0:
       continue
     buf.idx = 0
-    discard applyPosLookup(buf, gpos, lookup, mask, scale,
+    if not buf.successful or buf.haveOutput:
+      continue
+    let filter {.cursor.} = gpos.cachedInputFilter(int(li))
+    if not filter.mayCover(glyphs):
+      buf.idx = min(buf.len, buf.info.len)
+      continue
+    discard applyPosLookupFiltered(buf, gpos, lookup, filter, mask, scale,
       MaxNestingLevel, store, coords)
+
+proc applyPosLookups*(buf: var Buffer, gpos: GposData,
+    lookupIndices: openArray[uint16], mask: uint32, scale: Scale,
+    store: VarStore = VarStore(), coords: seq[float32] = @[]) =
+  if buf.isEmpty() or mask == 0: return
+  buf.applyPosLookups(gpos, lookupIndices, mask, scale, buf.positionGlyphs(),
+    store, coords)
 
 # --------------------------------------------------------------------------
 # Legacy `kern` table (mirrors harfrust aat/kern.rs machine_kern for

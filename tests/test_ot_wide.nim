@@ -1009,6 +1009,28 @@ proc singlePos4(covGlyphs: seq[uint32], fmt: uint16,
   result[4] = uint8((covOff shr 8) and 0xFF)
   result[5] = uint8(covOff and 0xFF)
 
+test "dense and sparse positioning filters preserve wide coverage ranges":
+  const first = 0x1003F'u32
+  for far in [first + 110, 0xFFFFFF'u32]:
+    var values: seq[seq[int16]]
+    for i in 0 .. 96: values.add(@[int16(i + 1)])
+    var sub = singlePos4(@[first], ValueXPlacement, values)
+    sub.setLen(int(readU32(sub, 2)))
+    sub.add(cov4(@[(first, first + 95, 0'u32), (far, far, 96'u32)]))
+    let raw = buildGposOneLookup("kern", GposSinglePos, sub)
+    let gpos = parseGpos(parseFont(buildFontTables(@[("GPOS", raw)]))).get
+    for gid in [first - 1, first, first + 1, first + 64, first + 95, first + 96, far]:
+      var b = newBuffer()
+      b.push(gid, 0)
+      b.info[0].mask = 0x100
+      b.applyPosLookups(gpos, [0'u16], 0x100, newScale(1000, 1000, 1000))
+      let expected =
+        if gid == far: 97
+        elif gid in first .. first + 95: int(gid - first + 1)
+        else: 0
+      check b.pos[0].xOffset == expected
+      check b.idx == b.len
+
 test "singlepos 3 wide coverage":
   let sub = singlePos3(1u32, 0x0001u16, @[50i16])
   let gpos = buildGposOneLookup("kern", 1u16, sub)

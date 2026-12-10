@@ -3,6 +3,7 @@ import std/options
 import ./aat/morx
 import ./buffer
 import ./draw
+import ./feature
 import ./normalize
 import ./scale
 import ./sfnt
@@ -12,6 +13,7 @@ import ./ot/coverage
 import ./ot/gpos
 import ./ot/gsub
 import ./ot/kern
+import ./ot/plan
 
 export scale
 export sfnt
@@ -24,6 +26,8 @@ type
     ## (same pattern as the outline cache). Table bytes are immutable
     ## per parsed font and parsing ignores the variation location
     ## (applied later from `varCoords`), so no invalidation is needed.
+    compiled: CompiledLayout
+    ## Most recent feature schedule for this shaper. Explicit plans retain their own.
     gsubDone*: bool
     ## True once GSUB parsing was attempted.
     gsub*: Option[GsubData]
@@ -124,6 +128,16 @@ proc cachedGpos*(f: ShaperFont): Option[GposData] =
     f.layout.gpos = parseGpos(f.font)
     f.layout.gposDone = true
   f.layout.gpos
+
+proc preparedFor*(font: ShaperFont, tags: LayoutTags, features: openArray[Feature],
+    preferred: CompiledLayout = nil): CompiledLayout =
+  let gsub = font.cachedGsub()
+  let gpos = font.cachedGpos()
+  if preferred.matches(gsub, gpos, tags, features): return preferred
+  if font.layout != nil and font.layout.compiled.matches(gsub, gpos, tags, features):
+    return font.layout.compiled
+  result = compileLayout(gsub, gpos, tags, features)
+  if font.layout != nil: font.layout.compiled = result
 
 proc cachedKern*(f: ShaperFont): Option[KernData] =
   ## Like `cachedGsub` for the legacy `kern` table (parsed only when a

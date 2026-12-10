@@ -317,20 +317,17 @@ proc preprocessHangul*(buf: var Buffer, sf: ShaperFont) =
     buf.nextGlyph()
   discard buf.sync()
 
-proc applyHangulGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
-    langTag: Tag, userFeatures: openArray[Feature], hm: HangulMasks) =
+proc applyHangulGsub*(buf: var Buffer, gsub: GsubData, resolved: LayoutFeatures,
+    userFeatures: openArray[Feature], hm: HangulMasks) =
   ## Applies ljmo/vjmo/tjmo/calt with per-glyph masks, then user
   ## features with fresh bits above the Hangul allocation (mirroring
   ## the arabic applier; already-applied tags are skipped).
-  let langOpt = gsubLangSys(gsub, scriptTag, langTag)
-  template lookupsFor(tagStr: string): seq[uint16] =
-    if langOpt.isNone: @[]
-    else: gsubLookupsForLang(gsub, langOpt.get,
-      tagFromStr(tagStr).toU32())
+  template lookupsFor(tagStr: string): untyped =
+    resolved.lookupGroup(tagFromStr(tagStr).toU32())
   template applyMasked(tagStr: string, mask: uint32) =
     if mask != 0u32:
       let lks = lookupsFor(tagStr)
-      if lks.len > 0:
+      if not lks.isEmpty:
         buf.applySubstLookups(gsub, lks, mask)
   applyMasked("ljmo", hm.ljmoMask)
   applyMasked("vjmo", hm.vjmoMask)
@@ -351,10 +348,12 @@ proc applyHangulGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
     let (m, v) = allocHangulMaskBit(uBit, f.value)
     if m == 0u32:
       continue
-    let lks =
-      if langOpt.isNone: @[]
-      else: gsubLookupsForLang(gsub, langOpt.get, f.tag.toU32())
-    if lks.len == 0:
+    let lks = resolved.lookupGroup(f.tag.toU32())
+    if lks.isEmpty:
       continue
     buf.setMasks(v, m, f.start, f.stop)
     buf.applySubstLookups(gsub, lks, m)
+
+proc applyHangulGsub*(buf: var Buffer, gsub: GsubData, scriptTag,
+    langTag: Tag, userFeatures: openArray[Feature], hm: HangulMasks) =
+  buf.applyHangulGsub(gsub, gsub.layoutFeatures(scriptTag, langTag), userFeatures, hm)

@@ -304,14 +304,13 @@ proc reorderUse*(buf: var Buffer, sf: ShaperFont): bool =
     stop = buf.nextSyllable(start)
   buf.successful
 
-proc applyUseFeature(buf: var Buffer, gsub: GsubData, scriptTag,
-    langTag: Tag, tagStr: string, mask: uint32, fresh: bool,
+proc applyUseFeature(buf: var Buffer, gsub: GsubData, resolved: LayoutFeatures,
+    tagStr: string, mask: uint32, fresh: bool,
     perSyllable: bool, nextBit: var uint32) =
   ## Applies one automatic feature: fresh allocates a buffer-wide
   ## mask, otherwise the pre-tagged mask is used.
-  let lookups = gsubLookupsForTag(gsub, scriptTag, langTag,
-    tagFromStr(tagStr).toU32())
-  if lookups.len == 0:
+  let lookups = resolved.lookupGroup(tagFromStr(tagStr).toU32())
+  if lookups.isEmpty:
     return
   if fresh:
     let (m, v) = allocMaskBit(nextBit, 1u32)
@@ -325,7 +324,7 @@ proc applyUseFeature(buf: var Buffer, gsub: GsubData, scriptTag,
     buf.applySubstLookups(gsub, lookups, mask, perSyllable)
 
 proc applyUseGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
-    scriptTag, langTag: Tag, userFeatures: openArray[Feature],
+    resolved: LayoutFeatures, userFeatures: openArray[Feature],
     plan: var UseShapePlan) =
   ## Full USE GSUB: syllable setup with rphf/topographical masks,
   ## pre-processing group, reordering group with recording, basic
@@ -334,33 +333,33 @@ proc applyUseGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
   buf.setupSyllablesUse(plan)
   if not buf.successful:
     return
-  buf.applyUseFeature(gsub, scriptTag, langTag, "locl", 0u32, true,
+  buf.applyUseFeature(gsub, resolved, "locl", 0u32, true,
     true, plan.nextBit)
-  buf.applyUseFeature(gsub, scriptTag, langTag, "ccmp", 0u32, true,
+  buf.applyUseFeature(gsub, resolved, "ccmp", 0u32, true,
     true, plan.nextBit)
-  buf.applyUseFeature(gsub, scriptTag, langTag, "nukt", 0u32, true,
+  buf.applyUseFeature(gsub, resolved, "nukt", 0u32, true,
     true, plan.nextBit)
-  buf.applyUseFeature(gsub, scriptTag, langTag, "akhn", 0u32, true,
+  buf.applyUseFeature(gsub, resolved, "akhn", 0u32, true,
     true, plan.nextBit)
   buf.clearSubstitutedFlags()
-  buf.applyUseFeature(gsub, scriptTag, langTag, "rphf", plan.rphfMask,
+  buf.applyUseFeature(gsub, resolved, "rphf", plan.rphfMask,
     false, true, plan.nextBit)
   buf.recordRphfUse(plan)
   buf.clearSubstitutedFlags()
-  buf.applyUseFeature(gsub, scriptTag, langTag, "pref", 0u32, true,
+  buf.applyUseFeature(gsub, resolved, "pref", 0u32, true,
     true, plan.nextBit)
   buf.recordPrefUse()
   for t in UseBasicTags:
-    buf.applyUseFeature(gsub, scriptTag, langTag, t, 0u32, true, true,
+    buf.applyUseFeature(gsub, resolved, t, 0u32, true, true,
       plan.nextBit)
   if not buf.reorderUse(sf):
     return
   buf.clearSyllables()
   for i in 0 ..< 4:
-    buf.applyUseFeature(gsub, scriptTag, langTag, UseTopoTags[i],
+    buf.applyUseFeature(gsub, resolved, UseTopoTags[i],
       plan.topoMasks[i], false, false, plan.nextBit)
   for t in UseOtherTags:
-    buf.applyUseFeature(gsub, scriptTag, langTag, t, 0u32, true,
+    buf.applyUseFeature(gsub, resolved, t, 0u32, true,
       false, plan.nextBit)
   const useAutoTags = ["locl", "ccmp", "nukt", "akhn", "rphf", "pref",
     "rkrf", "abvf", "blwf", "half", "pstf", "vatu", "cjct", "isol",
@@ -379,9 +378,15 @@ proc applyUseGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
     let (m, v) = allocMaskBit(uBit, f.value)
     if m == 0u32:
       continue
-    let lks = gsubLookupsForTag(gsub, scriptTag, langTag, f.tag.toU32())
-    if lks.len == 0:
+    let lks = resolved.lookupGroup(f.tag.toU32())
+    if lks.isEmpty:
       continue
     buf.setMasks(v, m, f.start, f.stop)
     buf.applySubstLookups(gsub, lks, m)
   buf.clearSyllables()
+
+proc applyUseGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
+    scriptTag, langTag: Tag, userFeatures: openArray[Feature],
+    plan: var UseShapePlan) =
+  buf.applyUseGsub(sf, gsub, gsub.layoutFeatures(scriptTag, langTag),
+    userFeatures, plan)

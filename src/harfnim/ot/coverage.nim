@@ -3,6 +3,10 @@ import std/options
 import ../sfnt
 
 type
+  GlyphDigest* = object
+    ## Conservative summary of glyph IDs. Disjoint masks prove a miss.
+    words: array[3, uint64]
+
   CoverageRange* = tuple[first, last, index: uint32]
     ## One coverage range with its starting index.
 
@@ -28,6 +32,39 @@ type
     ## Class ranges for formats 2 and 4.
     isNone*: bool
     ## True for the empty sentinel.
+
+const DigestShifts = [4, 0, 6]
+
+func addGlyph*(d: var GlyphDigest, gid: uint32) {.inline.} =
+  for i, shift in DigestShifts:
+    let bit = (gid shr shift) and 63
+    d.words[i] = d.words[i] or (1'u64 shl bit)
+
+func addGlyphRange*(d: var GlyphDigest, first, last: uint32) =
+  ## Adds an inclusive range in constant time, including wide glyph IDs.
+  if first > last:
+    return
+  if first == last:
+    d.addGlyph(first)
+    return
+  for i, shift in DigestShifts:
+    let a = first shr shift
+    let b = last shr shift
+    if b - a >= 63:
+      d.words[i] = high(uint64)
+    else:
+      let lo = a and 63
+      let hi = b and 63
+      let left = high(uint64) shl lo
+      let right = high(uint64) shr (63 - hi)
+      let bits = if lo <= hi: left and right else: left or right
+      d.words[i] = d.words[i] or bits
+
+func mayIntersect*(a, b: GlyphDigest): bool {.inline.} =
+  for i in 0 ..< DigestShifts.len:
+    if (a.words[i] and b.words[i]) == 0:
+      return false
+  true
 
 proc noCoverage*(): Coverage =
   ## Returns the empty coverage sentinel.

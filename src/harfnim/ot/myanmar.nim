@@ -178,17 +178,12 @@ proc reorderMyanmar*(buf: var Buffer, sf: ShaperFont): bool =
     stop = buf.nextSyllable(start)
   buf.successful
 
-proc lookupsForTag(gsub: GsubData, scriptTag, langTag: Tag,
-    tagStr: string): seq[uint16] =
-  # Resolves lookups for one tag under the shaping script.
-  gsubLookupsForTag(gsub, scriptTag, langTag, tagFromStr(tagStr).toU32())
-
 proc applyMyanmarFeature(buf: var Buffer, gsub: GsubData,
-    scriptTag, langTag: Tag, tagStr: string, perSyllable: bool,
+    resolved: LayoutFeatures, tagStr: string, perSyllable: bool,
     nextBit: var uint32) =
   ## Applies one automatic feature with a fresh buffer-wide mask.
-  let lookups = lookupsForTag(gsub, scriptTag, langTag, tagStr)
-  if lookups.len == 0:
+  let lookups = resolved.lookupGroup(tagFromStr(tagStr).toU32())
+  if lookups.isEmpty:
     return
   let (m, v) = allocMaskBit(nextBit, 1u32)
   if m == 0u32:
@@ -197,7 +192,7 @@ proc applyMyanmarFeature(buf: var Buffer, gsub: GsubData,
   buf.applySubstLookups(gsub, lookups, m, perSyllable)
 
 proc applyMyanmarGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
-    scriptTag, langTag: Tag, userFeatures: openArray[Feature]) =
+    resolved: LayoutFeatures, userFeatures: openArray[Feature]) =
   ## Full Myanmar GSUB: syllable setup, locl/ccmp, reordering, the
   ## four basic features in order, then the four other features after
   ## clearing syllables.
@@ -205,17 +200,17 @@ proc applyMyanmarGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
   if not buf.successful:
     return
   var nextBit = 8u32
-  buf.applyMyanmarFeature(gsub, scriptTag, langTag, "locl", true,
+  buf.applyMyanmarFeature(gsub, resolved, "locl", true,
     nextBit)
-  buf.applyMyanmarFeature(gsub, scriptTag, langTag, "ccmp", true,
+  buf.applyMyanmarFeature(gsub, resolved, "ccmp", true,
     nextBit)
   if not buf.reorderMyanmar(sf):
     return
   for t in MyanmarBasicTags:
-    buf.applyMyanmarFeature(gsub, scriptTag, langTag, t, true, nextBit)
+    buf.applyMyanmarFeature(gsub, resolved, t, true, nextBit)
   buf.clearSyllables()
   for t in MyanmarOtherTags:
-    buf.applyMyanmarFeature(gsub, scriptTag, langTag, t, false,
+    buf.applyMyanmarFeature(gsub, resolved, t, false,
       nextBit)
   const myanmarAutoTags = ["locl", "ccmp", "rphf", "pref", "blwf",
     "pstf", "pres", "abvs", "blws", "psts"]
@@ -233,9 +228,14 @@ proc applyMyanmarGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
     let (m, v) = allocMaskBit(uBit, f.value)
     if m == 0u32:
       continue
-    let lks = gsubLookupsForTag(gsub, scriptTag, langTag, f.tag.toU32())
-    if lks.len == 0:
+    let lks = resolved.lookupGroup(f.tag.toU32())
+    if lks.isEmpty:
       continue
     buf.setMasks(v, m, f.start, f.stop)
     buf.applySubstLookups(gsub, lks, m)
   buf.clearSyllables()
+
+proc applyMyanmarGsub*(buf: var Buffer, sf: ShaperFont, gsub: GsubData,
+    scriptTag, langTag: Tag, userFeatures: openArray[Feature]) =
+  buf.applyMyanmarGsub(sf, gsub, gsub.layoutFeatures(scriptTag, langTag),
+    userFeatures)
