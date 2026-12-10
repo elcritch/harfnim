@@ -11,17 +11,14 @@ import ./cff
 type
   FontError* = object of CatchableError
 
-  TableEntry* = object
-    ## Font table directory entry.
+  TableEntry* = object ## Font table directory entry.
     tag*: uint32
     ## Table tag.
     offset*: int
     ## Byte offset of the table.
-    length*: int
-    ## Byte length of the table.
+    length*: int ## Byte length of the table.
 
-  NameEntry* = object
-    ## Name table record.
+  NameEntry* = object ## Name table record.
     platformID*: uint16
     ## Platform id.
     encodingID*: uint16
@@ -30,11 +27,9 @@ type
     ## Language id.
     nameID*: uint16
     ## Name id.
-    bytes*: seq[uint8]
-    ## Raw name bytes.
+    bytes*: seq[uint8] ## Raw name bytes.
 
-  FvarAxis* = object
-    ## Variable font axis.
+  FvarAxis* = object ## Variable font axis.
     tag*: uint32
     ## Axis tag.
     min*: float32
@@ -45,11 +40,9 @@ type
     ## Maximum user value.
     hidden*: bool
     ## True when the axis is hidden.
-    nameID*: uint16
-    ## Name table id.
+    nameID*: uint16 ## Name table id.
 
-  AvarSegment* = tuple[fromV, toV: float32]
-    ## Avar remapping segment.
+  AvarSegment* = tuple[fromV, toV: float32] ## Avar remapping segment.
 
   CmapFast = object
     # The selected cmap subtable, validated once at parse time so lookups
@@ -131,13 +124,12 @@ type
     ## True when parsing succeeded.
     starts*: seq[int]
     ## Glyph start offsets.
-    ends*: seq[int]
-    ## Glyph end offsets.
+    ends*: seq[int] ## Glyph end offsets.
 
 proc tagOf(a, b, c, d: char): uint32 {.inline.} =
   # Builds a tag from four characters.
-  (uint32(uint8(a)) shl 24) or (uint32(uint8(b)) shl 16) or
-    (uint32(uint8(c)) shl 8) or uint32(uint8(d))
+  (uint32(uint8(a)) shl 24) or (uint32(uint8(b)) shl 16) or (uint32(uint8(c)) shl 8) or
+    uint32(uint8(d))
 
 const
   TagHead = 0x68656164u32
@@ -175,6 +167,7 @@ proc readU16*(bytes: openArray[uint8], off: int): uint16 {.inline.} =
 proc readU16Fast(bytes: openArray[uint8], off: int): uint16 {.inline.} =
   # Unchecked read for offsets the caller has already validated.
   (uint16(bytes[off]) shl 8) or uint16(bytes[off + 1])
+
 {.pop.}
 
 proc readI16*(bytes: openArray[uint8], off: int): int16 {.inline.} =
@@ -190,8 +183,9 @@ proc readU32*(bytes: openArray[uint8], off: int): uint32 {.inline.} =
 proc readU24*(bytes: openArray[uint8], off: int): uint32 {.inline.} =
   ## Reads a big endian uint24 with bounds checking.
   checkBounds(bytes, off, 3)
-  (uint32(bytes[off]) shl 16) or (uint32(bytes[off + 1]) shl 8) or
-    uint32(bytes[off + 2])
+  (uint32(bytes[off]) shl 16) or (uint32(bytes[off + 1]) shl 8) or uint32(
+    bytes[off + 2]
+  )
 
 proc readI24*(bytes: openArray[uint8], off: int): int32 =
   ## Reads a big endian int24 with sign extension.
@@ -220,8 +214,9 @@ proc i16be(bytes: seq[uint8], off: int): int16 {.used.} =
 proc u24be(bytes: seq[uint8], off: int): uint32 {.used.} =
   # Legacy big endian uint24 reader.
   checkBounds(bytes, off, 3)
-  (uint32(bytes[off]) shl 16) or (uint32(bytes[off + 1]) shl 8) or
-    uint32(bytes[off + 2])
+  (uint32(bytes[off]) shl 16) or (uint32(bytes[off + 1]) shl 8) or uint32(
+    bytes[off + 2]
+  )
 
 proc u32be(bytes: seq[uint8], off: int): uint32 {.used.} =
   # Legacy big endian uint32 reader.
@@ -246,8 +241,9 @@ proc tableData*(f: SfntFont, tag: uint32): tuple[ok: bool, offset, len: int] =
   else:
     (true, f.tables[i].offset, f.tables[i].length)
 
-proc parseCmapSelection(bytes: seq[uint8], cmapOff, cmapLen: int): tuple[
-    subtable: int, isSymbol: bool] =
+proc parseCmapSelection(
+    bytes: seq[uint8], cmapOff, cmapLen: int
+): tuple[subtable: int, isSymbol: bool] =
   # Picks the best cmap subtable by platform preference.
   let numTables = int(u16be(bytes, cmapOff + 2))
   if numTables > (cmapLen - 4) div 8:
@@ -258,11 +254,9 @@ proc parseCmapSelection(bytes: seq[uint8], cmapOff, cmapLen: int): tuple[
     let base = cmapOff + 4 + i * 8
     let relative = u32be(bytes, base + 4)
     if uint64(relative) <= uint64(cmapLen - 2):
-      recs.add((u16be(bytes, base), u16be(bytes, base + 2),
-        cmapOff + int(relative)))
+      recs.add((u16be(bytes, base), u16be(bytes, base + 2), cmapOff + int(relative)))
   const pref: array[6, tuple[p, e: uint16]] = [
-    (3u16, 10u16), (0u16, 4u16), (3u16, 1u16), (0u16, 3u16), (0u16, 0u16),
-    (3u16, 0u16),
+    (3u16, 10u16), (0u16, 4u16), (3u16, 1u16), (0u16, 3u16), (0u16, 0u16), (3u16, 0u16)
   ]
   for (p, e) in pref:
     for r in recs:
@@ -290,12 +284,17 @@ proc findCmap14Offset(bytes: seq[uint8], cmapOff, cmapLen: int): int =
 
 proc readU24At(bytes: seq[uint8], off: int): uint32 {.inline.} =
   # Reads an unchecked big endian uint24.
-  (uint32(bytes[off]) shl 16) or (uint32(bytes[off + 1]) shl 8) or
-    uint32(bytes[off + 2])
+  (uint32(bytes[off]) shl 16) or (uint32(bytes[off + 1]) shl 8) or uint32(
+    bytes[off + 2]
+  )
 
-proc cmap14VariantUncached(bytes: seq[uint8], sub: int, base,
-    selector: uint32, numGlyphs: uint16,
-    nominal: Option[uint32]): Option[uint32] =
+proc cmap14VariantUncached(
+    bytes: seq[uint8],
+    sub: int,
+    base, selector: uint32,
+    numGlyphs: uint16,
+    nominal: Option[uint32],
+): Option[uint32] =
   ## Resolves one (base, selector) pair through a format 14 subtable.
   ## Non-default mappings win; default ranges fall back to the nominal
   ## glyph. Malformed data yields none (contained, like other cmap
@@ -368,8 +367,7 @@ proc cmap14VariantUncached(bytes: seq[uint8], sub: int, base,
           return nominal
   none(uint32)
 
-proc parseNameRecords(bytes: seq[uint8], tableOff, tableLen: int): seq[
-    NameEntry] =
+proc parseNameRecords(bytes: seq[uint8], tableOff, tableLen: int): seq[NameEntry] =
   ## Parses the `name` table directory; formats share one record layout
   ## and malformed tables yield an empty list (contained).
   result = @[]
@@ -398,10 +396,15 @@ proc parseNameRecords(bytes: seq[uint8], tableOff, tableLen: int): seq[
     var raw = newSeq[uint8](length)
     for k in 0 ..< length:
       raw[k] = bytes[storage + strOff + k]
-    result.add(NameEntry(platformID: readU16(bytes, base),
-      encodingID: readU16(bytes, base + 2),
-      languageID: readU16(bytes, base + 4),
-      nameID: readU16(bytes, base + 6), bytes: raw))
+    result.add(
+      NameEntry(
+        platformID: readU16(bytes, base),
+        encodingID: readU16(bytes, base + 2),
+        languageID: readU16(bytes, base + 4),
+        nameID: readU16(bytes, base + 6),
+        bytes: raw,
+      )
+    )
 
 proc decodeNameUtf16Be(raw: seq[uint8]): string =
   # Decodes UTF-16BE as UTF-8 with replacement characters.
@@ -455,8 +458,7 @@ proc f2dot14ToFloat*(v: int16): float32 {.inline.} =
   ## Converts 2.14 fixed point to float.
   float32(v) / 16384.0f32
 
-proc parseFvarAxes*(bytes: seq[uint8], tableOff, tableLen: int): seq[
-    FvarAxis] =
+proc parseFvarAxes*(bytes: seq[uint8], tableOff, tableLen: int): seq[FvarAxis] =
   ## Parses `fvar` axes, skipping instances; malformed yields empty.
   result = @[]
   if tableOff < 0 or tableLen < 16 or tableOff + tableLen > bytes.len:
@@ -476,16 +478,20 @@ proc parseFvarAxes*(bytes: seq[uint8], tableOff, tableLen: int): seq[
     let base = tableOff + axesOff + i * axisSize
     if base + 20 > tableOff + tableLen or base + 20 > bytes.len:
       return @[]
-    result.add(FvarAxis(
-      tag: readU32(bytes, base),
-      min: fixedToFloat(cast[int32](readU32(bytes, base + 4))),
-      default: fixedToFloat(cast[int32](readU32(bytes, base + 8))),
-      max: fixedToFloat(cast[int32](readU32(bytes, base + 12))),
-      hidden: (readU16(bytes, base + 16) and 0x0001u16) != 0u16,
-      nameID: readU16(bytes, base + 18)))
+    result.add(
+      FvarAxis(
+        tag: readU32(bytes, base),
+        min: fixedToFloat(cast[int32](readU32(bytes, base + 4))),
+        default: fixedToFloat(cast[int32](readU32(bytes, base + 8))),
+        max: fixedToFloat(cast[int32](readU32(bytes, base + 12))),
+        hidden: (readU16(bytes, base + 16) and 0x0001u16) != 0u16,
+        nameID: readU16(bytes, base + 18),
+      )
+    )
 
-proc parseAvarMaps*(bytes: seq[uint8], tableOff, tableLen,
-    axisCount: int): seq[seq[AvarSegment]] =
+proc parseAvarMaps*(
+    bytes: seq[uint8], tableOff, tableLen, axisCount: int
+): seq[seq[AvarSegment]] =
   ## Parses `avar` maps per axis; missing maps are identity.
   result = newSeq[seq[AvarSegment]](max(axisCount, 0))
   if tableOff < 0 or tableLen < 8 or tableOff + tableLen > bytes.len:
@@ -586,16 +592,17 @@ proc prepareCmapFast(bytes: openArray[uint8], off, tableEnd: int): CmapFast =
     let first = uint32(readU16(bytes, off + 6))
     let count = int(readU16(bytes, off + 8))
     if count <= (size - 10) div 2:
-      result = CmapFast(offset: off, format: format, count: count, first: first,
-        limit: limit)
+      result =
+        CmapFast(offset: off, format: format, count: count, first: first, limit: limit)
   of 10u16:
     if size < 20:
       return
     let first = readU32(bytes, off + 12)
     let count = readU32(bytes, off + 16)
     if uint64(count) <= uint64((size - 20) div 2):
-      result = CmapFast(offset: off, format: format, count: int(count), first: first,
-        limit: limit)
+      result = CmapFast(
+        offset: off, format: format, count: int(count), first: first, limit: limit
+      )
   of 12u16, 13u16:
     if size < 16:
       return
@@ -621,8 +628,10 @@ proc cmapFastLookup(bytes: openArray[uint8], cm: CmapFast, cp: uint32): uint32 =
   let off = cm.offset
   case cm.format
   of 0u16:
-    if cp > 0xFFu32: 0u32
-    else: uint32(bytes[off + 6 + int(cp)])
+    if cp > 0xFFu32:
+      0u32
+    else:
+      uint32(bytes[off + 6 + int(cp)])
   of 4u16:
     if cp > 0xFFFFu32:
       return 0u32
@@ -653,7 +662,10 @@ proc cmapFastLookup(bytes: openArray[uint8], cm: CmapFast, cp: uint32): uint32 =
     if relative > cm.limit - p - 2:
       return 0u32
     let raw = uint32(be16(bytes, p + relative))
-    if raw == 0u32: 0u32 else: (raw + delta) and 0xFFFFu32
+    if raw == 0u32:
+      0u32
+    else:
+      (raw + delta) and 0xFFFFu32
   of 6u16, 10u16:
     if cp < cm.first or cp - cm.first >= uint32(cm.count):
       return 0u32
@@ -671,7 +683,11 @@ proc cmapFastLookup(bytes: openArray[uint8], cm: CmapFast, cp: uint32): uint32 =
         lo = mid + 1
       else:
         let glyph = be32(bytes, base + 8)
-        return if cm.format == 12u16: glyph + (cp - be32(bytes, base)) else: glyph
+        return
+          if cm.format == 12u16:
+            glyph + (cp - be32(bytes, base))
+          else:
+            glyph
     0u32
   else:
     0u32
@@ -755,35 +771,31 @@ proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
     result.fvarAxes = @[]
   let avar = result.tableData(TagAvar)
   if avar.ok and result.fvarAxes.len > 0:
-    result.avarMaps = parseAvarMaps(bytes, avar.offset, avar.len,
-      result.fvarAxes.len)
+    result.avarMaps = parseAvarMaps(bytes, avar.offset, avar.len, result.fvarAxes.len)
   else:
     result.avarMaps = newSeq[seq[AvarSegment]](result.fvarAxes.len)
   let hvar = result.tableData(TagHvar)
-  if hvar.ok and hvar.len >= 20 and
-      readU16(bytes, hvar.offset) == 1u16:
+  if hvar.ok and hvar.len >= 20 and readU16(bytes, hvar.offset) == 1u16:
     let storeOff = int(readU32(bytes, hvar.offset + 4))
     let advOff = int(readU32(bytes, hvar.offset + 8))
     if storeOff != 0:
-      result.hvarStore = parseItemVariationStore(bytes,
-        hvar.offset + storeOff, hvar.len - storeOff)
+      result.hvarStore =
+        parseItemVariationStore(bytes, hvar.offset + storeOff, hvar.len - storeOff)
     if advOff != 0 and result.hvarStore.ok:
-      result.hvarAdvMap = parseDeltaSetIndexMap(bytes,
-        hvar.offset + advOff, hvar.len - advOff)
+      result.hvarAdvMap =
+        parseDeltaSetIndexMap(bytes, hvar.offset + advOff, hvar.len - advOff)
   let vvar = result.tableData(TagVvar)
-  if vvar.ok and vvar.len >= 20 and
-      readU16(bytes, vvar.offset) == 1u16:
+  if vvar.ok and vvar.len >= 20 and readU16(bytes, vvar.offset) == 1u16:
     let storeOff = int(readU32(bytes, vvar.offset + 4))
     let advOff = int(readU32(bytes, vvar.offset + 8))
     if storeOff != 0:
-      result.vvarStore = parseItemVariationStore(bytes,
-        vvar.offset + storeOff, vvar.len - storeOff)
+      result.vvarStore =
+        parseItemVariationStore(bytes, vvar.offset + storeOff, vvar.len - storeOff)
     if advOff != 0 and result.vvarStore.ok:
-      result.vvarAdvMap = parseDeltaSetIndexMap(bytes,
-        vvar.offset + advOff, vvar.len - advOff)
+      result.vvarAdvMap =
+        parseDeltaSetIndexMap(bytes, vvar.offset + advOff, vvar.len - advOff)
   let mvar = result.tableData(TagMvar)
-  if mvar.ok and mvar.len >= 14 and
-      readU16(bytes, mvar.offset) == 1u16:
+  if mvar.ok and mvar.len >= 14 and readU16(bytes, mvar.offset) == 1u16:
     let recSize = int(readU16(bytes, mvar.offset + 6))
     let recCount = int(readU16(bytes, mvar.offset + 8))
     let storeOff = int(readU32(bytes, mvar.offset + 10))
@@ -793,22 +805,27 @@ proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
         recBase + recCount * recSize <= bytes.len:
       for i in 0 ..< recCount:
         let r = recBase + i * recSize
-        result.mvarRecords.add((tag: readU32(bytes, r),
-          outer: readU16(bytes, r + 4), inner: readU16(bytes, r + 6)))
+        result.mvarRecords.add(
+          (
+            tag: readU32(bytes, r),
+            outer: readU16(bytes, r + 4),
+            inner: readU16(bytes, r + 6),
+          )
+        )
     if storeOff != 0:
-      result.mvarStore = parseItemVariationStore(bytes,
-        mvar.offset + storeOff, mvar.len - storeOff)
+      result.mvarStore =
+        parseItemVariationStore(bytes, mvar.offset + storeOff, mvar.len - storeOff)
   # GDEF 1.3+: the ItemVariationStore that GPOS VariationIndex
   # tables reference. Earlier versions and malformed tables leave an
   # empty store (contained); shaping then behaves statically.
   let gdef = result.tableData(TagGdef)
-  if gdef.ok and gdef.len >= 18 and
-      readU16(bytes, gdef.offset) == 1u16 and
+  if gdef.ok and gdef.len >= 18 and readU16(bytes, gdef.offset) == 1u16 and
       readU16(bytes, gdef.offset + 2) >= 3u16:
     let varStoreOff = int(readU32(bytes, gdef.offset + 14))
     if varStoreOff != 0:
-      result.gdefVarStore = parseItemVariationStore(bytes,
-        gdef.offset + varStoreOff, gdef.len - varStoreOff)
+      result.gdefVarStore = parseItemVariationStore(
+        bytes, gdef.offset + varStoreOff, gdef.len - varStoreOff
+      )
   let gvar = result.tableData(TagGvar)
   if gvar.ok:
     result.gvarHeader = some(parseGvarHeader(bytes, gvar.offset, gvar.len))
@@ -834,12 +851,17 @@ proc cmapMapUncached(f: SfntFont, cp: uint32): Option[uint32] =
   if off < 0:
     return none(uint32)
   let cmap =
-    if f.cmapFast.offset == off and f.cmapFast.limit != 0: f.cmapFast
-    else: prepareCmapFast(f.bytes, off, f.bytes.len)
+    if f.cmapFast.offset == off and f.cmapFast.limit != 0:
+      f.cmapFast
+    else:
+      prepareCmapFast(f.bytes, off, f.bytes.len)
   if cmap.limit <= off or cmap.limit > f.bytes.len:
     return none(uint32)
   let gid = cmapFastLookup(f.bytes, cmap, cp)
-  if gid == 0u32: none(uint32) else: some(gid)
+  if gid == 0u32:
+    none(uint32)
+  else:
+    some(gid)
 
 proc mapUnicodeUncached(f: SfntFont, cp: uint32): Option[GlyphId]
 
@@ -859,10 +881,15 @@ proc mapUnicode*(f: SfntFont, cp: uint32): Option[GlyphId] =
   let entry = f.cmapCache[slot]
   if (entry shr 32) == uint64(cp) + 1:
     let gid = uint32(entry and 0xFFFFFFFFu64)
-    return if gid == 0u32: none(GlyphId) else: some(newGlyphId(gid))
+    return
+      if gid == 0u32:
+        none(GlyphId)
+      else:
+        some(newGlyphId(gid))
   result = mapUnicodeUncached(f, cp)
   let gid = if result.isSome: result.get.value else: 0u32
   f.cmapCache[slot] = ((uint64(cp) + 1) shl 32) or uint64(gid)
+
 when uncheckedShaping:
   {.pop.}
 
@@ -878,36 +905,41 @@ proc mapUnicodeUncached(f: SfntFont, cp: uint32): Option[GlyphId] =
   # TODO: legacy Arabic PUA pages (0xB200/0xB300) with arabic shaper tables
   none(GlyphId)
 
-proc mapUnicodeVariant*(f: SfntFont, base,
-    selector: uint32): Option[GlyphId] =
+proc mapUnicodeVariant*(f: SfntFont, base, selector: uint32): Option[GlyphId] =
   ## Maps a (base, variation selector) pair through cmap format 14.
   ## Default UVS entries resolve to the nominal glyph; non-default
   ## entries resolve to their mapped glyph. Returns none when the font
   ## has no format 14 subtable or the sequence is not covered.
   if f.cmap14Offset < 0:
     return none(GlyphId)
-  let nominal =
-    block:
-      let d = cmapMapUncached(f, base)
-      if d.isSome: some(d.get)
-      elif f.isSymbol and base < 0x100u32:
-        cmapMapUncached(f, base + 0xF000u32)
-      else: none(uint32)
-  let gid = cmap14VariantUncached(f.bytes, f.cmap14Offset, base, selector,
-    f.numGlyphs, nominal)
+  let nominal = block:
+    let d = cmapMapUncached(f, base)
+    if d.isSome:
+      some(d.get)
+    elif f.isSymbol and base < 0x100u32:
+      cmapMapUncached(f, base + 0xF000u32)
+    else:
+      none(uint32)
+  let gid =
+    cmap14VariantUncached(f.bytes, f.cmap14Offset, base, selector, f.numGlyphs, nominal)
   if gid.isNone:
     return none(GlyphId)
   some(newGlyphId(gid.get))
 
-proc fontName*(f: SfntFont, nameID: uint16, platformID = 3u16,
-    encodingID = 1u16, languageID = 0x0409u16): Option[string] =
+proc fontName*(
+    f: SfntFont,
+    nameID: uint16,
+    platformID = 3u16,
+    encodingID = 1u16,
+    languageID = 0x0409u16,
+): Option[string] =
   ## Returns the decoded `name` table string for an exact
   ## (platform, encoding, language, nameID) match, falling back to any
   ## record with the same nameID. Unicode/Windows strings decode from
   ## UTF-16BE; other platforms use a Latin-1 pass-through.
   for e in f.names:
-    if e.nameID == nameID and e.platformID == platformID and
-        e.encodingID == encodingID and e.languageID == languageID:
+    if e.nameID == nameID and e.platformID == platformID and e.encodingID == encodingID and
+        e.languageID == languageID:
       return some(decodeNameBytes(e))
   for e in f.names:
     if e.nameID == nameID:
@@ -938,16 +970,14 @@ proc hSideBearing*(f: SfntFont, gid: uint32): int32 {.inline.} =
     return 0i32
   int32(cast[int16](readU16Fast(f.bytes, off + n * 4 + int(trailing) * 2)))
 
-proc hAdvanceDelta*(f: SfntFont, gid: uint32,
-    coords: seq[float32]): int32 =
+proc hAdvanceDelta*(f: SfntFont, gid: uint32, coords: seq[float32]): int32 =
   ## HVAR advance adjustment at normalized coordinates; 0 when the
   ## font has no usable HVAR data or the location is empty.
   if coords.len == 0:
     return 0i32
   deltaFor(f.hvarStore, mapVarIndex(f.hvarAdvMap, int(gid)), coords)
 
-proc vAdvanceDelta*(f: SfntFont, gid: uint32,
-    coords: seq[float32]): int32 =
+proc vAdvanceDelta*(f: SfntFont, gid: uint32, coords: seq[float32]): int32 =
   ## VVAR advance adjustment (same contract as `hAdvanceDelta`).
   if coords.len == 0:
     return 0i32
@@ -1014,11 +1044,9 @@ proc os2TypoMetrics*(f: SfntFont): tuple[asc, desc: int32] =
   let os2 = f.tableData(TagOs2)
   if not os2.ok or os2.len < 72:
     return (0i32, 0i32)
-  (int32(readI16(f.bytes, os2.offset + 68)),
-    int32(readI16(f.bytes, os2.offset + 70)))
+  (int32(readI16(f.bytes, os2.offset + 68)), int32(readI16(f.bytes, os2.offset + 70)))
 
-proc mvarDelta*(f: SfntFont, tag: uint32,
-    coords: seq[float32]): int32 =
+proc mvarDelta*(f: SfntFont, tag: uint32, coords: seq[float32]): int32 =
   ## MVAR metric adjustment for the tag at normalized coordinates; 0
   ## when the font has no usable MVAR data, the tag is absent, or the
   ## location is empty.
@@ -1026,8 +1054,7 @@ proc mvarDelta*(f: SfntFont, tag: uint32,
     return 0i32
   for r in f.mvarRecords:
     if r.tag == tag:
-      return deltaFor(f.mvarStore,
-        (uint32(r.outer) shl 16) or uint32(r.inner), coords)
+      return deltaFor(f.mvarStore, (uint32(r.outer) shl 16) or uint32(r.inner), coords)
   0i32
 
 proc glyphOffsets(f: SfntFont): tuple[ok: bool, starts, ends: seq[int]] =
@@ -1075,8 +1102,7 @@ proc glyphOffsetCache(f: SfntFont): LocaCache =
     result.ends = ends
     result.done = true
 
-proc cachedGlyphOffsets*(f: SfntFont): tuple[ok: bool, starts,
-    ends: seq[int]] =
+proc cachedGlyphOffsets*(f: SfntFont): tuple[ok: bool, starts, ends: seq[int]] =
   ## Returns an owned copy of the glyph offset table.
   let cache = f.glyphOffsetCache()
   (cache.ok, cache.starts, cache.ends)
@@ -1090,15 +1116,15 @@ proc glyphDataRange(cache: LocaCache, gid: uint32): tuple[ok: bool, off, len: in
     return (false, 0, 0)
   (true, s, e - s)
 
-proc glyphDataRange*(f: SfntFont, gid: uint32): tuple[ok: bool, off,
-    len: int] =
+proc glyphDataRange*(f: SfntFont, gid: uint32): tuple[ok: bool, off, len: int] =
   ## Byte range of the `glyf` data for `gid`, or ok=false when the font
   ## has no glyf table or the id is out of range. Empty glyphs report
   ## len 0.
   f.glyphOffsetCache().glyphDataRange(gid)
 
-proc glyphBoundsUnscaled*(f: SfntFont,
-    gid: uint32): Option[tuple[xMin, yMin, xMax, yMax: int32]] =
+proc glyphBoundsUnscaled*(
+    f: SfntFont, gid: uint32
+): Option[tuple[xMin, yMin, xMax, yMax: int32]] =
   let (ok, s, len) = f.glyphDataRange(gid)
   if not ok or len < 10:
     return none(tuple[xMin, yMin, xMax, yMax: int32])
@@ -1109,20 +1135,29 @@ proc glyphBoundsUnscaled*(f: SfntFont,
     # Composite glyphs: no header box; use glyphBoundsComputed, which
     # walks the components.
     return none(tuple[xMin, yMin, xMax, yMax: int32])
-  some((int32(readI16(f.bytes, s + 2)), int32(readI16(f.bytes, s + 4)),
-    int32(readI16(f.bytes, s + 6)), int32(readI16(f.bytes, s + 8))))
+  some(
+    (
+      int32(readI16(f.bytes, s + 2)),
+      int32(readI16(f.bytes, s + 4)),
+      int32(readI16(f.bytes, s + 6)),
+      int32(readI16(f.bytes, s + 8)),
+    )
+  )
 
 proc numFaces*(data: openArray[uint8]): int =
   ## Counts faces in a font or collection.
   if data.len < 12:
     raise newException(FontError, "font too small")
-  var magic = (uint32(data[0]) shl 24) or (uint32(data[1]) shl 16) or
-    (uint32(data[2]) shl 8) or uint32(data[3])
+  var magic =
+    (uint32(data[0]) shl 24) or (uint32(data[1]) shl 16) or (uint32(data[2]) shl 8) or
+    uint32(data[3])
   if magic == 0x74746366u32:
     if data.len < 12:
       raise newException(FontError, "font too small")
-    int((uint32(data[8]) shl 24) or (uint32(data[9]) shl 16) or
-      (uint32(data[10]) shl 8) or uint32(data[11]))
+    int(
+      (uint32(data[8]) shl 24) or (uint32(data[9]) shl 16) or (uint32(data[10]) shl 8) or
+        uint32(data[11])
+    )
   else:
     1
 
@@ -1134,8 +1169,9 @@ proc hasGvar*(f: SfntFont): bool {.inline.} =
   ## True when the font holds a gvar table.
   f.tableData(TagGvar).ok
 
-proc rawGlyphContours*(f: SfntFont, gid: uint32,
-    coords: seq[float32] = @[]): Option[seq[TTContour]] =
+proc rawGlyphContours*(
+    f: SfntFont, gid: uint32, coords: seq[float32] = @[]
+): Option[seq[TTContour]] =
   ## File point numbering for `gid` (no implicit-midpoint
   ## materialization, no closing-point duplication): bytecode point
   ## indices address exactly these points in order, so the TrueType
@@ -1146,24 +1182,27 @@ proc rawGlyphContours*(f: SfntFont, gid: uint32,
   let (ok, off, len) = cache.glyphDataRange(gid)
   if not ok or len < 10:
     return none(seq[TTContour])
-  proc at(id: uint32): tuple[ok: bool, off: int,
-      len: int] {.closure.} =
+  proc at(id: uint32): tuple[ok: bool, off: int, len: int] {.closure.} =
     cache.glyphDataRange(id)
+
   if coords.len > 0:
     if f.gvarHeader.isSome:
-      return decodeGlyphOutlines(f.bytes, off, len, at, 0, gid,
-        f.gvarHeader.get, f.bytes, coords)
+      return decodeGlyphOutlines(
+        f.bytes, off, len, at, 0, gid, f.gvarHeader.get, f.bytes, coords
+      )
     # A caller can create an SfntFont directly without parseFont.
     let gvar = f.tableData(TagGvar)
     if gvar.ok:
       let header = parseGvarHeader(f.bytes, gvar.offset, gvar.len)
-      return decodeGlyphOutlines(f.bytes, off, len, at, 0, gid,
-        header, f.bytes, coords)
+      return decodeGlyphOutlines(f.bytes, off, len, at, 0, gid, header, f.bytes, coords)
   decodeGlyphOutlines(f.bytes, off, len, at, 0, gid)
 
-proc drawGlyf(f: SfntFont, gid: uint32,
+proc drawGlyf(
+    f: SfntFont,
+    gid: uint32,
     cb: proc(op: DrawOp) {.closure.},
-    coords: seq[float32] = @[]): bool =
+    coords: seq[float32] = @[],
+): bool =
   # Emits a TrueType outline with variation tuning.
   let contours = f.rawGlyphContours(gid, coords)
   if contours.isNone or contours.get.len == 0:
@@ -1171,9 +1210,12 @@ proc drawGlyf(f: SfntFont, gid: uint32,
   emitContours(contours.get, cb)
   true
 
-proc drawCff(f: SfntFont, gid: uint32,
+proc drawCff(
+    f: SfntFont,
+    gid: uint32,
     cb: proc(op: DrawOp) {.closure.},
-    coords: seq[float32] = @[]): bool =
+    coords: seq[float32] = @[],
+): bool =
   # Emits a CFF or CFF2 outline, preferring CFF2 when present.
   let t2 = f.tableData(TagCff2)
   if t2.ok:
@@ -1189,9 +1231,12 @@ proc drawCff(f: SfntFont, gid: uint32,
     return false
   drawCffGlyph(c.get, gid, cb)
 
-proc drawGlyph*(f: SfntFont, gid: uint32,
+proc drawGlyph*(
+    f: SfntFont,
+    gid: uint32,
     cb: proc(op: DrawOp) {.closure.},
-    coords: seq[float32] = @[]): bool =
+    coords: seq[float32] = @[],
+): bool =
   ## Emits the outline of `gid` as draw ops. TrueType `glyf` outlines
   ## take precedence when present, otherwise the CFF table is used.
   ## `coords` are normalized variation coordinates for `gvar`
@@ -1203,18 +1248,21 @@ proc drawGlyph*(f: SfntFont, gid: uint32,
     return f.drawGlyf(gid, cb, coords)
   f.drawCff(gid, cb, coords)
 
-proc glyphOutline*(f: SfntFont, gid: uint32,
-    coords: seq[float32] = @[]): Option[GlyphOutline] =
+proc glyphOutline*(
+    f: SfntFont, gid: uint32, coords: seq[float32] = @[]
+): Option[GlyphOutline] =
   ## Collects `drawGlyph` into a value outline.
   var b = OutlineBuilder()
-  if not b.collectInto(proc(
-      cb: proc(op: DrawOp) {.closure.}): bool =
-    f.drawGlyph(gid, cb, coords)):
+  if not b.collectInto(
+    proc(cb: proc(op: DrawOp) {.closure.}): bool =
+      f.drawGlyph(gid, cb, coords)
+  ):
     return none(GlyphOutline)
   some(b.finish())
 
-proc glyphBoundsComputed*(f: SfntFont,
-    gid: uint32): Option[tuple[xMin, yMin, xMax, yMax: int32]] =
+proc glyphBoundsComputed*(
+    f: SfntFont, gid: uint32
+): Option[tuple[xMin, yMin, xMax, yMax: int32]] =
   ## Bounding box computed from the decoded outline. Covers composite
   ## glyphs and CFF outlines, for which the `glyf` header box is
   ## unavailable.

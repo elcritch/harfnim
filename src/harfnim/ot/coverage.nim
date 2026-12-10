@@ -3,7 +3,6 @@ import std/options
 import ../buildmode
 import ../sfnt
 
-
 type
   GlyphDigest* = object
     ## Conservative summary of glyph IDs. Disjoint masks prove a miss.
@@ -19,28 +18,23 @@ type
   CoverageRange* = tuple[first, last, index: uint32]
     ## One coverage range with its starting index.
 
-  Coverage* = object
-    ## Glyph coverage set.
+  Coverage* = object ## Glyph coverage set.
     glyphs*: seq[uint32]
     ## Sorted glyph list for formats 1 and 3.
     ranges*: seq[CoverageRange]
     ## Sorted ranges for formats 2 and 4.
-    present*: bool
-    ## False for the empty sentinel.
+    present*: bool ## False for the empty sentinel.
 
-  ClassRange* = tuple[first, last, classId: uint32]
-    ## One class definition range.
+  ClassRange* = tuple[first, last, classId: uint32] ## One class definition range.
 
-  ClassDef* = object
-    ## Glyph class assignment.
+  ClassDef* = object ## Glyph class assignment.
     start*: uint32
     ## First glyph id for the values list.
     classes*: seq[uint32]
     ## Per glyph classes for formats 1 and 3.
     ranges*: seq[ClassRange]
     ## Class ranges for formats 2 and 4.
-    isNone*: bool
-    ## True for the empty sentinel.
+    isNone*: bool ## True for the empty sentinel.
 
 const DigestShifts = [4, 0, 6]
 
@@ -72,7 +66,11 @@ func addGlyphRange*(d: var GlyphDigest, first, last: uint32) =
       let hi = b and 63
       let left = high(uint64) shl lo
       let right = high(uint64) shr (63 - hi)
-      let bits = if lo <= hi: left and right else: left or right
+      let bits =
+        if lo <= hi:
+          left and right
+        else:
+          left or right
       d.words[i] = d.words[i] or bits
 
 when uncheckedShaping:
@@ -106,7 +104,8 @@ iterator coverageRanges(c: Coverage): tuple[first, last: uint32] =
     for gid in c.glyphs:
       yield (gid, gid)
     for r in c.ranges:
-      if r.first <= r.last: yield (r.first, r.last)
+      if r.first <= r.last:
+        yield (r.first, r.last)
 
 proc buildInputFilter*[L](lookup: L): InputFilter =
   ## Summarizes the first-glyph coverages of a lookup; `L` provides a
@@ -121,11 +120,13 @@ proc buildInputFilter*[L](lookup: L): InputFilter =
       result.last = max(result.last, last)
       count += uint64(last) - first + 1
       result.digest.addGlyphRange(first, last)
-  if count == 0: return
+  if count == 0:
+    return
   let span = uint64(result.last) - result.first + 1
   # Cap exact sets at 512 bytes per lookup. Wider coverages fall back to
   # the digest for per-glyph rejection.
-  if span > 4096: return
+  if span > 4096:
+    return
   result.bits = newSeq[uint64](int((span + 63) div 64))
   for coverage in lookup.firstCoverages:
     for first, last in coverage.coverageRanges:
@@ -133,8 +134,10 @@ proc buildInputFilter*[L](lookup: L): InputFilter =
       let hi = last - result.first
       for word in lo shr 6 .. hi shr 6:
         var bits = high(uint64)
-        if word == lo shr 6: bits = bits shl (lo and 63)
-        if word == hi shr 6: bits = bits and (high(uint64) shr (63 - (hi and 63)))
+        if word == lo shr 6:
+          bits = bits shl (lo and 63)
+        if word == hi shr 6:
+          bits = bits and (high(uint64) shr (63 - (hi and 63)))
         result.bits[word] = result.bits[word] or bits
 
 let unfilteredInput* = InputFilter()
@@ -144,9 +147,12 @@ when uncheckedShaping:
   {.push checks: off.}
 func mayCover*(filter: InputFilter, gid: uint32): bool {.inline.} =
   ## False only when no first-glyph coverage can contain `gid`.
-  if not filter.built: return true
-  if gid < filter.first or gid > filter.last: return false
-  if filter.bits.len == 0: return filter.digest.mayHave(gid)
+  if not filter.built:
+    return true
+  if gid < filter.first or gid > filter.last:
+    return false
+  if filter.bits.len == 0:
+    return filter.digest.mayHave(gid)
   let offset = gid - filter.first
   (filter.bits[offset shr 6] and (1'u64 shl (offset and 63))) != 0
 when uncheckedShaping:
@@ -214,8 +220,11 @@ proc parseClassDef*(bytes: openArray[uint8], off: int): ClassDef =
     var ranges = newSeq[ClassRange](rangeCount)
     for i in 0 ..< rangeCount:
       let base = off + 4 + i * 6
-      ranges[i] = (uint32(readU16(bytes, base)),
-        uint32(readU16(bytes, base + 2)), uint32(readU16(bytes, base + 4)))
+      ranges[i] = (
+        uint32(readU16(bytes, base)),
+        uint32(readU16(bytes, base + 2)),
+        uint32(readU16(bytes, base + 4)),
+      )
     rangeClassDef(ranges)
   elif format == 3u16:
     # 24-bit glyphs and classes: start u24, count u24, classes u24[].
@@ -239,8 +248,9 @@ proc parseClassDef*(bytes: openArray[uint8], off: int): ClassDef =
     var ranges = newSeq[ClassRange](rangeCount)
     for i in 0 ..< rangeCount:
       let base = off + 5 + i * 8
-      ranges[i] = (readU24(bytes, base), readU24(bytes, base + 3),
-        uint32(readU16(bytes, base + 6)))
+      ranges[i] = (
+        readU24(bytes, base), readU24(bytes, base + 3), uint32(readU16(bytes, base + 6))
+      )
     rangeClassDef(ranges)
   else:
     noClassDef()
@@ -270,6 +280,7 @@ proc classOf*(c: ClassDef, gid: uint32): uint32 =
     else:
       return r.classId
   0u32
+
 when uncheckedShaping:
   {.pop.}
 
@@ -293,8 +304,11 @@ proc parseCoverage*(bytes: openArray[uint8], off: int): Coverage =
     var ranges = newSeq[CoverageRange](count)
     for i in 0 ..< count:
       let base = off + 4 + i * 6
-      ranges[i] = (uint32(readU16(bytes, base)),
-        uint32(readU16(bytes, base + 2)), uint32(readU16(bytes, base + 4)))
+      ranges[i] = (
+        uint32(readU16(bytes, base)),
+        uint32(readU16(bytes, base + 2)),
+        uint32(readU16(bytes, base + 4)),
+      )
     Coverage(glyphs: @[], ranges: ranges, present: true)
   elif format == 3u16:
     if off + 5 > bytes.len:
@@ -315,8 +329,8 @@ proc parseCoverage*(bytes: openArray[uint8], off: int): Coverage =
     var ranges = newSeq[CoverageRange](count)
     for i in 0 ..< count:
       let base = off + 5 + i * 9
-      ranges[i] = (readU24(bytes, base), readU24(bytes, base + 3),
-        readU24(bytes, base + 6))
+      ranges[i] =
+        (readU24(bytes, base), readU24(bytes, base + 3), readU24(bytes, base + 6))
     Coverage(glyphs: @[], ranges: ranges, present: true)
   else:
     noCoverage()
@@ -352,6 +366,7 @@ proc coverageIndexRaw*(c: Coverage, gid: uint32): int =
     else:
       return int(r.index + (gid - r.first))
   -1
+
 when uncheckedShaping:
   {.pop.}
 
@@ -368,5 +383,6 @@ when uncheckedShaping:
 proc covers*(c: Coverage, gid: uint32): bool {.inline.} =
   ## True when the glyph is covered.
   c.coverageIndexRaw(gid) >= 0
+
 when uncheckedShaping:
   {.pop.}
