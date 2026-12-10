@@ -78,21 +78,28 @@ proc preferredScriptTags*(script: Script, oldTag: Tag): seq[Tag] =
     result.add(nt.get)
   result.add(oldTag)
 
-proc chooseGsubScript*(gsub: GsubData, script: Option[Script],
-    oldTag: Tag): Tag =
-  ## Resolves the shaping script tag against the font: the first
-  ## preferred tag present in GSUB, else DFLT when present, else the
-  ## old tag (preserving the previous no-table behaviour).
+proc chooseLayoutScript(scripts: openArray[tuple[tag: uint32, script: ScriptTable]],
+    script: Option[Script], oldTag: Tag): Tag =
   if script.isSome:
     for t in preferredScriptTags(script.get, oldTag):
-      for s in gsub.scripts:
+      for s in scripts:
         if s.tag == t.toU32():
           return t
   let dflt = defaultScriptTag()
-  for s in gsub.scripts:
+  for s in scripts:
     if s.tag == dflt.toU32():
       return dflt
   oldTag
+
+proc chooseGsubScript*(gsub: GsubData, script: Option[Script],
+    oldTag: Tag): Tag =
+  ## Resolves the preferred script tag against the GSUB table.
+  chooseLayoutScript(gsub.scripts, script, oldTag)
+
+proc chooseGposScript*(gpos: GposData, script: Option[Script],
+    oldTag: Tag): Tag =
+  ## Resolves GPOS independently; the table can contain different scripts.
+  chooseLayoutScript(gpos.scripts, script, oldTag)
 
 proc isDfltOrLatn(t: Tag): bool =
   # True for DFLT or latn script records.
