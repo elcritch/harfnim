@@ -1,10 +1,18 @@
 ## Lookup groups for one resolved OpenType language system.
 
 import std/[macros, options, tables]
+import ../buildmode
 import ../feature
 import ../tag
 import ./gpos
 import ./maskbits
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 type
   LayoutFeatures* = ref object
@@ -56,36 +64,43 @@ func collect(features: LayoutFeatures, records: openArray[tuple[tag: uint32, loo
   for index in lang.featureIndices:
     collectIndex(index)
 
-func collectFeatures*(gsub: GsubData, language: Option[LangSys]): LayoutFeatures =
+func collectFeatures*(gsub: GsubData, language: Option[LangSys]): LayoutFeatures {.inline.} =
   if language.isSome:
     result = LayoutFeatures(gsub: gsub)
     result.collect(gsub.features, language.get)
 
-func collectFeatures*(gpos: GposData, language: Option[LangSys]): LayoutFeatures =
+func collectFeatures*(gpos: GposData, language: Option[LangSys]): LayoutFeatures {.inline.} =
   if language.isSome:
     result = LayoutFeatures(gpos: gpos)
     result.collect(gpos.features, language.get)
 
-func lookupGroup*(features: LayoutFeatures, tag: uint32): LookupGroup =
+func lookupGroup*(features: LayoutFeatures, tag: uint32): LookupGroup {.inline.} =
   LookupGroup(source: features, index: features.groupFor(tag))
 
 func isEmpty*(group: LookupGroup): bool = group.index == 0
 
 iterator lookupLists*(group: LookupGroup): lent seq[uint16] =
-  if not group.isEmpty:
-    let source = group.source
+  # Groups and steps are public, so a caller can pair them with another
+  # LayoutFeatures: check each index against what it reads.
+  let source = group.source
+  if not group.isEmpty and source != nil and group.index >= 0 and
+      group.index < source.groups.len:
     for i in source.groups[group.index]:
-      if source.gsub != nil: yield source.gsub.features[i].lookups
-      else: yield source.gpos.features[i].lookups
+      if source.gsub != nil:
+        if int(i) < source.gsub.features.len:
+          yield source.gsub.features[i].lookups
+      elif source.gpos != nil:
+        if int(i) < source.gpos.features.len:
+          yield source.gpos.features[i].lookups
 
 func lookupIndices*(group: LookupGroup): seq[uint16] =
   ## Returns an owned list for script plans with editable lookup arrays.
   for indices in group.lookupLists: result.add(indices)
 
-func hasFeature*(features: LayoutFeatures, feature: DefaultFeature): bool =
+func hasFeature*(features: LayoutFeatures, feature: DefaultFeature): bool {.inline.} =
   features != nil and features.known[feature] != 0
 
-func lookupGroup*(features: LayoutFeatures, step: FeatureStep): LookupGroup =
+func lookupGroup*(features: LayoutFeatures, step: FeatureStep): LookupGroup {.inline.} =
   LookupGroup(source: features, index: step.group)
 
 const ArabicPositioning = [dfAbvm, dfBlwm, dfMark, dfMkmk, dfCurs, dfDist]
@@ -116,3 +131,6 @@ func featureSteps*(features: LayoutFeatures, requests: openArray[Feature],
     if group != 0:
       result.add FeatureStep(group: group, mask: mask, value: value,
         first: f.start, past: f.stop)
+
+when uncheckedShaping:
+  {.pop.}

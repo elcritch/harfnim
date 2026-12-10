@@ -75,11 +75,11 @@ proc u16(c: var Cursor): uint16 =
   else:
     (hi shl 8) or lo
 
-proc i16(c: var Cursor): int16 =
+proc i16(c: var Cursor): int16 {.inline.} =
   # Reads a big endian int16.
   cast[int16](c.u16())
 
-proc i8(c: var Cursor): int8 =
+proc i8(c: var Cursor): int8 {.inline.} =
   # Reads a signed byte.
   cast[int8](c.u8())
 
@@ -104,7 +104,7 @@ proc u32(c: var Cursor): uint32 =
   else:
     (a shl 24) or (b shl 16) or (d shl 8) or e
 
-proc i32(c: var Cursor): int32 =
+proc i32(c: var Cursor): int32 {.inline.} =
   # Reads a big endian int32.
   cast[int32](c.u32())
 
@@ -207,11 +207,11 @@ proc parseVarStoreInner(bytes: seq[uint8], off, len: int,
     datas[d] = VarData(regionIndexes: ridx, deltas: rows)
   result = VarStore(ok: true, regions: regions, datas: datas)
 
-proc parseItemVariationStore*(bytes: seq[uint8], off, len: int): VarStore =
+proc parseItemVariationStore*(bytes: seq[uint8], off, len: int): VarStore {.inline.} =
   ## Parses an item variation store, yielding empty on bad input.
   parseVarStoreInner(bytes, off, len, false)
 
-proc parseVarStore*(bytes: seq[uint8], off, len: int): VarStore =
+proc parseVarStore*(bytes: seq[uint8], off, len: int): VarStore {.inline.} =
   ## Parses a variation store, yielding empty on bad input.
   parseVarStoreInner(bytes, off, len, true)
 
@@ -257,7 +257,7 @@ proc parseDeltaSetIndexMap*(bytes: seq[uint8], off, len: int): DeltaSetIndexMap 
     entries[i] = (outer shl outerShift) or inner
   result = DeltaSetIndexMap(ok: true, entries: entries)
 
-proc mapVarIndex*(m: DeltaSetIndexMap, gid: int): uint32 =
+proc mapVarIndex*(m: DeltaSetIndexMap, gid: int): uint32 {.inline.} =
   ## Glyph id to packed variation index; out-of-range glyphs and
   ## malformed maps yield the no-variation sentinel.
   if not m.ok or gid < 0 or gid >= m.entries.len:

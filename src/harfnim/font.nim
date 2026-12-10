@@ -1,5 +1,6 @@
 import std/options
 
+import ./buildmode
 import ./aat/morx
 import ./buffer
 import ./draw
@@ -19,6 +20,13 @@ export scale
 export sfnt
 export draw
 export variations
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 type
   LayoutTables* = ref object
@@ -77,9 +85,12 @@ type
 
 var shaperTagCounter = 1
 
-proc nextShaperTag(): int =
+proc nextShaperTag(): int {.inline.} =
   result = shaperTagCounter
   inc shaperTagCounter
+
+when uncheckedShaping:
+  {.pop.}
 
 proc readGlyphClasses(font: SfntFont): Option[ClassDef] =
   let gdef = font.tableData(tagFromStr("GDEF").toU32())
@@ -92,6 +103,9 @@ proc readGlyphClasses(font: SfntFont): Option[ClassDef] =
       font.bytes.toOpenArray(gdef.offset, gdef.offset + gdef.len - 1), classOffset)
     if not classes.isNone:
       return some(classes)
+
+when uncheckedShaping:
+  {.push checks: off.}
 
 proc newShaperFont*(font: SfntFont): ShaperFont =
   ## Creates a shaper handle over a parsed font.
@@ -139,11 +153,12 @@ proc preparedFor*(font: ShaperFont, tags: LayoutTags, features: openArray[Featur
   result = compileLayout(gsub, gpos, tags, features)
   if font.layout != nil: font.layout.compiled = result
 
-proc cachedKern*(f: ShaperFont): Option[KernData] =
+proc cachedKern*(f: ShaperFont): lent Option[KernData] =
   ## Like `cachedGsub` for the legacy `kern` table (parsed only when a
   ## kern feature is requested and GPOS supplied no kern for the script).
+  ## Borrowed from the shared cache, so shaping does not copy kern pairs.
   if f.layout == nil:
-    return parseKern(f.font)
+    f.layout = LayoutTables()
   if not f.layout.kernDone:
     f.layout.kern = parseKern(f.font)
     f.layout.kernDone = true
@@ -153,16 +168,11 @@ const
   TagMorx = 0x6D6F7278u32
   TagFeat = 0x66656174u32
 
-proc cachedMorx*(f: ShaperFont): Option[MorxTable] =
-  ## Like `cachedGsub` for the AAT `morx` table.
+proc cachedMorx*(f: ShaperFont): lent Option[MorxTable] =
+  ## Like `cachedGsub` for the AAT `morx` table. Borrowed from the shared
+  ## cache, so shaping does not copy the parsed state tables.
   if f.layout == nil:
-    let t = f.font.tableData(TagMorx)
-    if not t.ok:
-      return none(MorxTable)
-    let m = parseMorxTable(f.font.bytes, t.offset, t.len)
-    if m.ok:
-      return some(m)
-    return none(MorxTable)
+    f.layout = LayoutTables()
   if not f.layout.morxDone:
     let t = f.font.tableData(TagMorx)
     var m = MorxTable(ok: false)
@@ -173,13 +183,10 @@ proc cachedMorx*(f: ShaperFont): Option[MorxTable] =
     f.layout.morxDone = true
   f.layout.morx
 
-proc cachedFeat*(f: ShaperFont): Option[seq[FeatEntry]] =
+proc cachedFeat*(f: ShaperFont): lent Option[seq[FeatEntry]] =
   ## Like `cachedGsub` for the AAT `feat` table.
   if f.layout == nil:
-    let t = f.font.tableData(TagFeat)
-    if not t.ok:
-      return none(seq[FeatEntry])
-    return some(parseFeat(f.font.bytes, t.offset, t.len))
+    f.layout = LayoutTables()
   if not f.layout.featDone:
     let t = f.font.tableData(TagFeat)
     if t.ok:
@@ -187,11 +194,11 @@ proc cachedFeat*(f: ShaperFont): Option[seq[FeatEntry]] =
     f.layout.featDone = true
   f.layout.feat
 
-proc setScale*(f: var ShaperFont, scale: int32) =
+proc setScale*(f: var ShaperFont, scale: int32) {.inline.} =
   ## Sets uniform scale from font units.
   f.scale = newScale(scale, scale, int32(f.unitsPerEm))
 
-proc setScaleSeparate*(f: var ShaperFont, xScale, yScale: int32) =
+proc setScaleSeparate*(f: var ShaperFont, xScale, yScale: int32) {.inline.} =
   ## Sets separate horizontal and vertical scales.
   f.scale = newScale(xScale, yScale, int32(f.unitsPerEm))
 
@@ -205,11 +212,11 @@ proc setVariations*(f: var ShaperFont,
   f.varCoords = normalizeCoords(f.font.fvarAxes, f.font.avarMaps, vars)
   f.outlineCache = newOutlineCache(f.outlineCache.maxItems)
 
-proc normalizedCoords*(f: ShaperFont): seq[float32] =
+proc normalizedCoords*(f: ShaperFont): seq[float32] {.inline.} =
   ## Returns the normalized variation coordinates.
   f.varCoords
 
-proc nominalGlyph*(f: ShaperFont, cp: uint32): Option[GlyphId] =
+proc nominalGlyph*(f: ShaperFont, cp: uint32): Option[GlyphId] {.inline.} =
   ## Maps a codepoint to its nominal glyph.
   f.font.mapUnicode(cp)
 
@@ -226,11 +233,11 @@ proc nominalGlyphs*(f: ShaperFont, infos: var seq[GlyphInfo], first,
     infos[i].setNormalizerGlyphIndex(gid.get.value)
     inc result
 
-proc variationGlyph*(f: ShaperFont, base, selector: uint32): Option[GlyphId] =
+proc variationGlyph*(f: ShaperFont, base, selector: uint32): Option[GlyphId] {.inline.} =
   ## Maps a base plus variation selector pair.
   f.font.mapUnicodeVariant(base, selector)
 
-proc hAdvance*(f: ShaperFont, gid: GlyphId): int32 =
+proc hAdvance*(f: ShaperFont, gid: GlyphId): int32 {.inline.} =
   ## Scaled horizontal advance with variation deltas.
   let base = f.font.hAdvance(gid.value) +
     f.font.hAdvanceDelta(gid.value, f.varCoords)
@@ -337,7 +344,7 @@ proc glyphExtents*(f: ShaperFont, gid: GlyphId): Option[GlyphExtents] =
   some(f.scale.scaleExtents(GlyphExtents(xBearing: xMin, yBearing: yMax,
     width: xMax - xMin, height: yMin - yMax)))
 
-proc hasGlyph*(f: ShaperFont, cp: uint32): bool =
+proc hasGlyph*(f: ShaperFont, cp: uint32): bool {.inline.} =
   ## True when the font maps the codepoint.
   f.nominalGlyph(cp).isSome
 
@@ -352,3 +359,6 @@ proc normalizeContextFor*(f: ShaperFont): NormalizeContext =
     variationGlyph = proc(base, selector: uint32): Option[GlyphId] =
       ff.variationGlyph(base, selector),
   )
+
+when uncheckedShaping:
+  {.pop.}

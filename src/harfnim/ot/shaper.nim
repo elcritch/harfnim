@@ -101,11 +101,11 @@ proc chooseGposScript*(gpos: GposData, script: Option[Script],
   ## Resolves GPOS independently; the table can contain different scripts.
   chooseLayoutScript(gpos.scripts, script, oldTag)
 
-proc isDfltOrLatn(t: Tag): bool =
+proc isDfltOrLatn(t: Tag): bool {.inline.} =
   # True for DFLT or latn script records.
   t == defaultScriptTag() or t == tagFromStr("latn")
 
-proc isIndy3(t: Tag): bool =
+proc isIndy3(t: Tag): bool {.inline.} =
   # True for xxx3 Indic script records routed to USE.
   (t.toU32() and 0xFFu32) == 0x33u32
 
@@ -196,7 +196,7 @@ proc categorizeShaper*(script: Option[Script], isHorizontal: bool,
     return skUse
   skDefault
 
-proc gposHasMark*(gpos: GposData, scriptTag, langTag: Tag): bool =
+proc gposHasMark*(gpos: GposData, scriptTag, langTag: Tag): bool {.inline.} =
   ## Whether the `mark` feature resolves to lookups for the script.
   ## Mirrors harfrust `plan.has_gpos_mark` (used to gate Hebrew
   ## presentation-form composition).

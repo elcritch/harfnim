@@ -2,11 +2,19 @@ import std/options
 import std/strformat
 import std/strutils
 
+import ./buildmode
 import ./direction
 import ./language
 import ./script
 import ./tag
 import ./unicode
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 type
   Mask* = uint32
@@ -14,13 +22,13 @@ type
   GlyphId* = distinct uint32
     ## Glyph identifier wrapping a raw id.
 
-proc newGlyphId*(v: uint32): GlyphId =
+proc newGlyphId*(v: uint32): GlyphId {.inline.} =
   ## Wraps a raw id as a glyph id.
   GlyphId(v)
-proc value*(g: GlyphId): uint32 =
+proc value*(g: GlyphId): uint32 {.inline.} =
   ## Returns the raw id.
   uint32(g)
-proc `==`*(a, b: GlyphId): bool =
+proc `==`*(a, b: GlyphId): bool {.inline.} =
   ## True when both ids match.
   uint32(a) == uint32(b)
 
@@ -51,19 +59,19 @@ type
     posVar*: uint32
     ## Packed attachment chain and type.
 
-proc attachChain*(p: GlyphPosition): int16 =
+proc attachChain*(p: GlyphPosition): int16 {.inline.} =
   ## Attachment chain offset to the parent glyph.
   cast[int16](uint16(p.posVar and 0xFFFFu32))
 
-proc setAttachChain*(p: var GlyphPosition, n: int16) =
+proc setAttachChain*(p: var GlyphPosition, n: int16) {.inline.} =
   ## Sets the attachment chain offset.
   p.posVar = (p.posVar and 0xFFFF0000u32) or uint32(cast[uint16](n))
 
-proc attachType*(p: GlyphPosition): uint8 =
+proc attachType*(p: GlyphPosition): uint8 {.inline.} =
   ## Attachment type of the positioned glyph.
   uint8((p.posVar shr 16) and 0xFFu32)
 
-proc setAttachType*(p: var GlyphPosition, n: uint8) =
+proc setAttachType*(p: var GlyphPosition, n: uint8) {.inline.} =
   ## Sets the attachment type.
   p.posVar = (p.posVar and 0xFF00FFFFu32) or (uint32(n) shl 16)
 
@@ -103,14 +111,14 @@ type
     infoVars*: array[2, uint32]
     ## Packed property, ligature, syllable, and shaper state.
 
-proc flagsOf*(g: GlyphInfo): GlyphFlags =
+proc flagsOf*(g: GlyphInfo): GlyphFlags {.inline.} =
   ## Reads the glyph flags from the mask.
   GlyphFlags(g.mask)
 
-proc asCodepoint*(g: GlyphInfo): uint32 =
+proc asCodepoint*(g: GlyphInfo): uint32 {.inline.} =
   ## Reads the id as a codepoint.
   g.glyphId
-proc asGlyph*(g: GlyphInfo): GlyphId =
+proc asGlyph*(g: GlyphInfo): GlyphId {.inline.} =
   ## Reads the id as a glyph id.
   GlyphId(g.glyphId)
 
@@ -123,84 +131,84 @@ proc asGid16*(g: GlyphInfo): tuple[ok: bool, gid: uint16] =
 
 # --- packed var-word accessors (layout mirrors harfrust vars: [u32; 2]) ---
 
-proc getVarU8*(g: GlyphInfo, varIndex, index: int): uint8 =
+proc getVarU8*(g: GlyphInfo, varIndex, index: int): uint8 {.inline.} =
   ## Reads a packed byte from a var word.
-  uint8((g.infoVars[varIndex] shr (index * 8)) and 0xFFu32)
+  uint8((g.infoVars[varIndex and 1] shr (index * 8)) and 0xFFu32)
 
-proc setVarU8*(g: var GlyphInfo, varIndex, index: int, v: uint8) =
+proc setVarU8*(g: var GlyphInfo, varIndex, index: int, v: uint8) {.inline.} =
   ## Writes a packed byte into a var word.
   let shift = index * 8
-  g.infoVars[varIndex] =
-    (g.infoVars[varIndex] and not (0xFFu32 shl shift)) or (uint32(v) shl shift)
+  g.infoVars[varIndex and 1] =
+    (g.infoVars[varIndex and 1] and not (0xFFu32 shl shift)) or (uint32(v) shl shift)
 
-proc getVarU16*(g: GlyphInfo, varIndex, index: int): uint16 =
+proc getVarU16*(g: GlyphInfo, varIndex, index: int): uint16 {.inline.} =
   ## Reads a packed half word from a var word.
-  uint16((g.infoVars[varIndex] shr (index * 16)) and 0xFFFFu32)
+  uint16((g.infoVars[varIndex and 1] shr (index * 16)) and 0xFFFFu32)
 
-proc setVarU16*(g: var GlyphInfo, varIndex, index: int, v: uint16) =
+proc setVarU16*(g: var GlyphInfo, varIndex, index: int, v: uint16) {.inline.} =
   ## Writes a packed half word into a var word.
   let shift = index * 16
-  g.infoVars[varIndex] =
-    (g.infoVars[varIndex] and not (0xFFFFu32 shl shift)) or (uint32(v) shl shift)
+  g.infoVars[varIndex and 1] =
+    (g.infoVars[varIndex and 1] and not (0xFFFFu32 shl shift)) or (uint32(v) shl shift)
 
-proc getVarU32*(g: GlyphInfo, varIndex: int): uint32 =
+proc getVarU32*(g: GlyphInfo, varIndex: int): uint32 {.inline.} =
   ## Reads a whole var word.
-  g.infoVars[varIndex]
+  g.infoVars[varIndex and 1]
 
-proc setVarU32*(g: var GlyphInfo, varIndex: int, v: uint32) =
+proc setVarU32*(g: var GlyphInfo, varIndex: int, v: uint32) {.inline.} =
   ## Writes a whole var word.
-  g.infoVars[varIndex] = v
+  g.infoVars[varIndex and 1] = v
 
 # var1 (infoVars[0]): low u16 = glyph props (OT phase) / whole word =
 # normalizer glyph index (normalize phase); byte 2 = lig props; byte 3 = syllable
 # var2 (infoVars[1]): low u16 = unicode props; bytes 2..3 = shaper scratch
 
-proc unicodeProps*(g: GlyphInfo): uint16 =
+proc unicodeProps*(g: GlyphInfo): uint16 {.inline.} =
   ## Reads the Unicode property word.
   g.getVarU16(1, 0)
-proc setUnicodeProps*(g: var GlyphInfo, v: uint16) =
+proc setUnicodeProps*(g: var GlyphInfo, v: uint16) {.inline.} =
   ## Writes the Unicode property word.
   g.setVarU16(1, 0, v)
 
-proc glyphProps*(g: GlyphInfo): uint16 =
+proc glyphProps*(g: GlyphInfo): uint16 {.inline.} =
   ## Reads the GDEF glyph class word.
   g.getVarU16(0, 0)
-proc setGlyphProps*(g: var GlyphInfo, v: uint16) =
+proc setGlyphProps*(g: var GlyphInfo, v: uint16) {.inline.} =
   ## Writes the GDEF glyph class word.
   g.setVarU16(0, 0, v)
 
-proc ligProps*(g: GlyphInfo): uint8 =
+proc ligProps*(g: GlyphInfo): uint8 {.inline.} =
   ## Reads the ligature property byte.
   g.getVarU8(0, 2)
-proc setLigProps*(g: var GlyphInfo, v: uint8) =
+proc setLigProps*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the ligature property byte.
   g.setVarU8(0, 2, v)
 
-proc syllable*(g: GlyphInfo): uint8 =
+proc syllable*(g: GlyphInfo): uint8 {.inline.} =
   ## Reads the syllable index.
   g.getVarU8(0, 3)
-proc setSyllable*(g: var GlyphInfo, v: uint8) =
+proc setSyllable*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the syllable index.
   g.setVarU8(0, 3, v)
 
-proc normalizerGlyphIndex*(g: GlyphInfo): uint32 =
+proc normalizerGlyphIndex*(g: GlyphInfo): uint32 {.inline.} =
   ## Reads the normalizer glyph index.
   g.getVarU32(0)
-proc setNormalizerGlyphIndex*(g: var GlyphInfo, v: uint32) =
+proc setNormalizerGlyphIndex*(g: var GlyphInfo, v: uint32) {.inline.} =
   ## Writes the normalizer glyph index.
   g.setVarU32(0, v)
 
-proc otShaperCategory*(g: GlyphInfo): uint8 =
+proc otShaperCategory*(g: GlyphInfo): uint8 {.inline.} =
   ## Reads the shaper category byte.
   g.getVarU8(1, 2)
-proc setOtShaperCategory*(g: var GlyphInfo, v: uint8) =
+proc setOtShaperCategory*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the shaper category byte.
   g.setVarU8(1, 2, v)
 
-proc otShaperAuxiliary*(g: GlyphInfo): uint8 =
+proc otShaperAuxiliary*(g: GlyphInfo): uint8 {.inline.} =
   ## Reads the shaper scratch byte.
   g.getVarU8(1, 3)
-proc setOtShaperAuxiliary*(g: var GlyphInfo, v: uint8) =
+proc setOtShaperAuxiliary*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the shaper scratch byte.
   g.setVarU8(1, 3, v)
 
@@ -208,50 +216,50 @@ proc setOtShaperAuxiliary*(g: var GlyphInfo, v: uint8) =
 # GlyphFlags operators and predicates
 # --------------------------------------------------------------------------
 
-proc toBits*(f: GlyphFlags): uint32 =
+proc toBits*(f: GlyphFlags): uint32 {.inline.} =
   ## Returns the raw flag bits.
   uint32(f)
-proc fromBitsTruncate*(bits: uint32): GlyphFlags =
+proc fromBitsTruncate*(bits: uint32): GlyphFlags {.inline.} =
   ## Builds flags keeping only defined bits.
   GlyphFlags(bits and DefinedGlyphFlagBits)
 
-proc contains*(a, b: GlyphFlags): bool =
+proc contains*(a, b: GlyphFlags): bool {.inline.} =
   ## True when all bits of b are set in a.
   (uint32(a) and uint32(b)) == uint32(b)
-proc intersects*(a, b: GlyphFlags): bool =
+proc intersects*(a, b: GlyphFlags): bool {.inline.} =
   ## True when a and b share any bit.
   (uint32(a) and uint32(b)) != 0
 
-proc `or`*(a, b: GlyphFlags): GlyphFlags =
+proc `or`*(a, b: GlyphFlags): GlyphFlags {.inline.} =
   ## Union of two flag sets.
   GlyphFlags(uint32(a) or uint32(b))
-proc `and`*(a, b: GlyphFlags): GlyphFlags =
+proc `and`*(a, b: GlyphFlags): GlyphFlags {.inline.} =
   ## Intersection of two flag sets.
   GlyphFlags(uint32(a) and uint32(b))
-proc `not`*(a: GlyphFlags): GlyphFlags =
+proc `not`*(a: GlyphFlags): GlyphFlags {.inline.} =
   ## Negation limited to defined bits.
   GlyphFlags((not uint32(a)) and DefinedGlyphFlagBits)
-proc `==`*(a, b: GlyphFlags): bool =
+proc `==`*(a, b: GlyphFlags): bool {.inline.} =
   ## True when both flag sets match.
   uint32(a) == uint32(b)
 
-proc isUnsafeToBreak*(f: GlyphFlags): bool =
+proc isUnsafeToBreak*(f: GlyphFlags): bool {.inline.} =
   ## True when breaking here is unsafe.
   f.intersects(UnsafeToBreak)
-proc isUnsafeToConcat*(f: GlyphFlags): bool =
+proc isUnsafeToConcat*(f: GlyphFlags): bool {.inline.} =
   ## True when concatenating here is unsafe.
   f.intersects(UnsafeToConcat)
-proc isSafeToInsertTatweel*(f: GlyphFlags): bool =
+proc isSafeToInsertTatweel*(f: GlyphFlags): bool {.inline.} =
   ## True when tatweel insertion is safe here.
   f.intersects(SafeToInsertTatweel)
 
-proc unsafeToBreak*(g: GlyphInfo): bool =
+proc unsafeToBreak*(g: GlyphInfo): bool {.inline.} =
   ## True when breaking before this glyph is unsafe.
   g.flagsOf().isUnsafeToBreak()
-proc unsafeToConcat*(g: GlyphInfo): bool =
+proc unsafeToConcat*(g: GlyphInfo): bool {.inline.} =
   ## True when concatenating at this glyph is unsafe.
   g.flagsOf().isUnsafeToConcat()
-proc safeToInsertTatweel*(g: GlyphInfo): bool =
+proc safeToInsertTatweel*(g: GlyphInfo): bool {.inline.} =
   ## True when tatweel insertion is safe at this glyph.
   g.flagsOf().isSafeToInsertTatweel()
 
@@ -369,11 +377,11 @@ proc clusterLevelCode*(l: ClusterLevel): uint32 =
   of clCharacters: ClusterLevelCharacters
   of clGraphemes: ClusterLevelGraphemes
 
-proc isMonotone*(l: ClusterLevel): bool =
+proc isMonotone*(l: ClusterLevel): bool {.inline.} =
   ## True for monotone cluster levels.
   l == clMonotoneGraphemes or l == clMonotoneCharacters
 
-proc isGraphemes*(l: ClusterLevel): bool =
+proc isGraphemes*(l: ClusterLevel): bool {.inline.} =
   ## True for grapheme cluster levels.
   l == clMonotoneGraphemes or l == clGraphemes
 
@@ -401,19 +409,19 @@ const
   DefinedBufferFlagBits* = 0x0000_00FFu32
     ## Mask of defined buffer flag bits.
 
-proc toBits*(f: BufferFlags): uint32 =
+proc toBits*(f: BufferFlags): uint32 {.inline.} =
   ## Returns the raw flag bits.
   uint32(f)
-proc `==`*(a, b: BufferFlags): bool =
+proc `==`*(a, b: BufferFlags): bool {.inline.} =
   ## True when both flag sets match.
   uint32(a) == uint32(b)
-proc `or`*(a, b: BufferFlags): BufferFlags =
+proc `or`*(a, b: BufferFlags): BufferFlags {.inline.} =
   ## Union of two flag sets.
   BufferFlags(uint32(a) or uint32(b))
-proc `and`*(a, b: BufferFlags): BufferFlags =
+proc `and`*(a, b: BufferFlags): BufferFlags {.inline.} =
   ## Intersection of two flag sets.
   BufferFlags(uint32(a) and uint32(b))
-proc contains*(a, b: BufferFlags): bool =
+proc contains*(a, b: BufferFlags): bool {.inline.} =
   ## True when all bits of b are set in a.
   (uint32(a) and uint32(b)) == uint32(b)
 
@@ -435,13 +443,13 @@ const
   NoAdvances* = SerializeFlags(0b0010_0000u8)
     ## Hide advances.
 
-proc toBits*(f: SerializeFlags): uint8 =
+proc toBits*(f: SerializeFlags): uint8 {.inline.} =
   ## Returns the raw flag bits.
   uint8(f)
-proc `==`*(a, b: SerializeFlags): bool =
+proc `==`*(a, b: SerializeFlags): bool {.inline.} =
   ## True when both flag sets match.
   uint8(a) == uint8(b)
-proc contains*(a, b: SerializeFlags): bool =
+proc contains*(a, b: SerializeFlags): bool {.inline.} =
   ## True when all bits of b are set in a.
   (uint8(a) and uint8(b)) == uint8(b)
 
@@ -453,7 +461,7 @@ type
   BufferVar* = tuple[width, varIndex, index: uint8]
     ## Bit range descriptor for a packed buffer variable.
 
-proc varBits*(v: BufferVar): uint8 =
+proc varBits*(v: BufferVar): uint8 {.inline.} =
   ## Computes the bit mask for a packed variable.
   let start = (v.varIndex - 1) * 4 + v.index * v.width
   let stop = start + v.width
@@ -591,8 +599,8 @@ proc clear*(b: var Buffer) =
   b.haveOutput = false
   b.havePositions = false
   b.idx = 0
-  b.info.setLen(0)
-  b.pos.setLen(0)
+  # info/pos lengths are capacity; keep it so the next text reuses the
+  # storage instead of regrowing and zero filling it.
   b.len = 0
   b.outLen = 0
   b.haveSeparateOutput = false
@@ -609,26 +617,19 @@ proc reset*(b: var Buffer) =
   b.invisible = none(GlyphId)
   b.notFoundVs = none(uint32)
 
-proc contentType*(b: Buffer): Option[ContentType] =
+proc contentType*(b: Buffer): Option[ContentType] {.inline.} =
   ## Returns the content stage.
   b.contentType
-proc setContentType*(b: var Buffer, t: Option[ContentType]) =
+proc setContentType*(b: var Buffer, t: Option[ContentType]) {.inline.} =
   ## Sets the content stage.
   b.contentType = t
 
-proc length*(b: Buffer): int =
+proc length*(b: Buffer): int {.inline.} =
   ## Returns the logical glyph count.
   b.len
-proc isEmpty*(b: Buffer): bool =
+proc isEmpty*(b: Buffer): bool {.inline.} =
   ## True when the buffer holds no glyphs.
   b.len == 0
-
-proc ensure*(b: var Buffer, size: int): bool =
-  ## Grows capacity to size; false when past maxLen.
-  if size <= b.info.len:
-    true
-  else:
-    b.enlarge(size)
 
 proc enlarge*(b: var Buffer, size: int): bool =
   ## Geometric growth capped by maxLen.
@@ -644,13 +645,41 @@ proc enlarge*(b: var Buffer, size: int): bool =
     cap = b.maxLen
   if size > cap:
     cap = size
-  b.info.setLen(cap)
-  b.pos.setLen(cap)
+  # Never shrink: `len <= min(info.len, pos.len)` is what keeps the
+  # unchecked shaping loops in bounds.
+  b.info.setLen(max(cap, b.info.len))
+  b.pos.setLen(max(cap, b.pos.len))
   true
+
+proc ensure*(b: var Buffer, size: int): bool =
+  ## Grows capacity to size; false when past maxLen.
+  # Callers write `info[len ..< size]` next, so a negative public `len`
+  # must fail here.
+  if size < 0 or b.len < 0:
+    b.successful = false
+    return false
+  if size <= b.info.len and size <= b.pos.len:
+    true
+  else:
+    b.enlarge(size)
+
+proc checkSpans*(b: var Buffer): bool =
+  ## Checks the public counters against the storage before a pass whose
+  ## loops trust them. Grows `pos` when a caller filled `info` directly.
+  ## Marks the buffer failed and returns false when they disagree.
+  if b.len >= 0 and b.len <= b.info.len and b.pos.len < b.len:
+    b.pos.setLen(b.info.len)
+  let outCap = if b.haveSeparateOutput: b.outInfo.len else: b.info.len
+  if b.len < 0 or b.len > b.info.len or b.len > b.pos.len or
+      b.idx < 0 or b.idx > b.len or b.outLen < 0 or b.outLen > outCap or
+      b.contextLen[0] notin 0 .. ContextLength or
+      b.contextLen[1] notin 0 .. ContextLength:
+    b.successful = false
+  b.successful
 
 proc setLength*(b: var Buffer, n: int): bool =
   ## Sets the logical length, zero filling new slots.
-  if not b.ensure(n):
+  if n < 0 or not b.ensure(n):
     return false
   if n > b.len:
     for i in b.len ..< n:
@@ -661,10 +690,10 @@ proc setLength*(b: var Buffer, n: int): bool =
   b.len = n
   true
 
-proc reserve*(b: var Buffer, size: int): bool =
+proc reserve*(b: var Buffer, size: int): bool {.inline.} =
   ## Reserves capacity; mirrors ensure.
   b.ensure(size)
-proc allocationSuccessful*(b: Buffer): bool =
+proc allocationSuccessful*(b: Buffer): bool {.inline.} =
   ## True when no allocation or operation limit failed.
   b.successful
 
@@ -729,23 +758,18 @@ proc decodeUtf8At(s: string, pos: int): tuple[cp: uint32, size: int] =
 
 proc pushStr*(b: var Buffer, text: string) =
   ## Pushes a UTF-8 string with byte offset clusters.
-  var count = 0
-  var p = 0
-  while p < text.len:
-    let (_, size) = decodeUtf8At(text, p)
-    inc count
-    p += size
-  if not b.ensure(b.len + count):
+  # Each codepoint takes at least one byte, so text.len bounds the count.
+  if not b.ensure(b.len + text.len):
     return
   b.contentType = some(contentUnicode)
-  p = 0
+  var p = 0
   while p < text.len:
     let (cp, size) = decodeUtf8At(text, p)
     b.info[b.len] = GlyphInfo(glyphId: cp, cluster: uint32(p))
     inc b.len
     p += size
 
-proc clearContext(b: var Buffer, side: int) =
+proc clearContext(b: var Buffer, side: int) {.inline.} =
   # Clears one context side.
   b.contextLen[side] = 0
 
@@ -771,8 +795,9 @@ proc setPreContextCodepoints*(b: var Buffer, codepoints: openArray[uint32]) =
 
 proc preContextCodepoints*(b: Buffer): seq[uint32] =
   ## Returns the pre-context codepoints.
-  result = newSeq[uint32](b.contextLen[0])
-  for i in 0 ..< b.contextLen[0]:
+  let n = clamp(b.contextLen[0], 0, ContextLength)
+  result = newSeq[uint32](n)
+  for i in 0 ..< n:
     result[i] = b.context[0][i]
 
 proc setPostContext*(b: var Buffer, text: string) =
@@ -794,66 +819,67 @@ proc setPostContextCodepoints*(b: var Buffer, codepoints: openArray[uint32]) =
 
 proc postContextCodepoints*(b: Buffer): seq[uint32] =
   ## Returns the post-context codepoints.
-  result = newSeq[uint32](b.contextLen[1])
-  for i in 0 ..< b.contextLen[1]:
+  let n = clamp(b.contextLen[1], 0, ContextLength)
+  result = newSeq[uint32](n)
+  for i in 0 ..< n:
     result[i] = b.context[1][i]
 
-proc direction*(b: Buffer): Direction =
+proc direction*(b: Buffer): Direction {.inline.} =
   ## Returns the text direction.
   b.direction
-proc setDirection*(b: var Buffer, d: Direction) =
+proc setDirection*(b: var Buffer, d: Direction) {.inline.} =
   ## Sets the text direction.
   b.direction = d
 
-proc script*(b: Buffer): Option[Script] =
+proc script*(b: Buffer): Option[Script] {.inline.} =
   ## Returns the guessed script.
   b.script
-proc setScript*(b: var Buffer, s: Option[Script]) =
+proc setScript*(b: var Buffer, s: Option[Script]) {.inline.} =
   ## Sets the script.
   b.script = s
 
-proc language*(b: Buffer): Option[Language] =
+proc language*(b: Buffer): Option[Language] {.inline.} =
   ## Returns the language.
   b.language
-proc setLanguage*(b: var Buffer, l: Option[Language]) =
+proc setLanguage*(b: var Buffer, l: Option[Language]) {.inline.} =
   ## Sets the language.
   b.language = l
 
-proc flags*(b: Buffer): BufferFlags =
+proc flags*(b: Buffer): BufferFlags {.inline.} =
   ## Returns the behavior flags.
   b.flags
-proc setFlags*(b: var Buffer, f: BufferFlags) =
+proc setFlags*(b: var Buffer, f: BufferFlags) {.inline.} =
   ## Sets the behavior flags.
   b.flags = f
 
-proc clusterLevel*(b: Buffer): ClusterLevel =
+proc clusterLevel*(b: Buffer): ClusterLevel {.inline.} =
   ## Decodes the cluster merging level.
   clusterLevelFromCode(b.clusterLevel)
 
-proc setClusterLevel*(b: var Buffer, l: ClusterLevel) =
+proc setClusterLevel*(b: var Buffer, l: ClusterLevel) {.inline.} =
   ## Encodes the cluster merging level.
   b.clusterLevel = l.clusterLevelCode()
 
-proc invisibleGlyph*(b: Buffer): Option[GlyphId] =
+proc invisibleGlyph*(b: Buffer): Option[GlyphId] {.inline.} =
   ## Returns the invisible glyph override.
   b.invisible
-proc setInvisibleGlyph*(b: var Buffer, g: Option[GlyphId]) =
+proc setInvisibleGlyph*(b: var Buffer, g: Option[GlyphId]) {.inline.} =
   ## Sets the invisible glyph override.
   b.invisible = g
 
-proc notFoundVsGlyph*(b: Buffer): Option[uint32] =
+proc notFoundVsGlyph*(b: Buffer): Option[uint32] {.inline.} =
   ## Returns the not found variation selector glyph.
   b.notFoundVs
-proc setNotFoundVsGlyph*(b: var Buffer, g: Option[uint32]) =
+proc setNotFoundVsGlyph*(b: var Buffer, g: Option[uint32]) {.inline.} =
   ## Sets the not found variation selector glyph.
   b.notFoundVs = g
 
-proc glyphInfos*(b: var Buffer): var seq[GlyphInfo] =
+proc glyphInfos*(b: var Buffer): var seq[GlyphInfo] {.inline.} =
   ## Mutable access to glyph storage.
   b.info
 proc glyphInfosView*(b: Buffer): seq[GlyphInfo] =
   ## Logical slice of glyph storage.
-  if b.len <= b.info.len:
+  if b.len >= 0 and b.len <= b.info.len:
     b.info[0 ..< b.len]
   else:
     @[]
@@ -862,12 +888,12 @@ proc glyphPositions*(b: Buffer): seq[GlyphPosition] =
   ## Logical slice of positions, empty without positions.
   if not b.havePositions:
     return @[]
-  if b.len <= b.pos.len:
+  if b.len >= 0 and b.len <= b.pos.len:
     b.pos[0 ..< b.len]
   else:
     @[]
 
-proc glyphPositionsMut*(b: var Buffer): var seq[GlyphPosition] =
+proc glyphPositionsMut*(b: var Buffer): var seq[GlyphPosition] {.inline.} =
   ## Mutable positions, allocating them first.
   if not b.havePositions:
     b.clearPositions()
@@ -877,13 +903,17 @@ proc reverseRange*(b: var Buffer, first, last: int) =
   ## Reverses glyphs and positions in [first, last).
   if last - first < 2:
     return
+  if first < 0 or last > b.info.len or
+      (b.havePositions and last > b.pos.len):
+    b.successful = false
+    return
   for i in 0 ..< (last - first) div 2:
     swap(b.info[first + i], b.info[last - 1 - i])
   if b.havePositions:
     for i in 0 ..< (last - first) div 2:
       swap(b.pos[first + i], b.pos[last - 1 - i])
 
-proc reverse*(b: var Buffer) =
+proc reverse*(b: var Buffer) {.inline.} =
   ## Reverses the whole buffer.
   if b.isEmpty():
     return
@@ -896,7 +926,7 @@ proc reverseClusters*(b: var Buffer) =
 
 proc resetClusters*(b: var Buffer) =
   ## Resets clusters to glyph indices.
-  for i in 0 ..< b.len:
+  for i in 0 ..< min(b.len, b.info.len):
     b.info[i].cluster = uint32(i)
 
 # --------------------------------------------------------------------------
@@ -936,26 +966,26 @@ proc initUnicodeProps*(g: var GlyphInfo, scratch: var uint32) =
       props = props or UnicodePropContinuation
   g.setUnicodeProps(props)
 
-proc unhide*(g: var GlyphInfo) =
+proc unhide*(g: var GlyphInfo) {.inline.} =
   ## Clears the hidden bit.
   g.setUnicodeProps(g.unicodeProps() and not UnicodePropHidden)
 
 # --- unicode_props helpers (mirror hb-ot-layout.hh getters) ---
 
-proc generalCategory*(g: GlyphInfo): GeneralCategory =
+proc generalCategory*(g: GlyphInfo): GeneralCategory {.inline.} =
   ## Reads the general category.
   GeneralCategory(uint8(g.unicodeProps() and UnicodePropGeneralCategory))
 
-proc setGeneralCategory*(g: var GlyphInfo, cat: GeneralCategory) =
+proc setGeneralCategory*(g: var GlyphInfo, cat: GeneralCategory) {.inline.} =
   ## Writes the general category.
   g.setUnicodeProps((g.unicodeProps() and not UnicodePropGeneralCategory) or
     uint16(uint8(cat)))
 
-proc isUnicodeMark*(g: GlyphInfo): bool =
+proc isUnicodeMark*(g: GlyphInfo): bool {.inline.} =
   ## True for Unicode marks.
   g.generalCategory().isMark()
 
-proc setModifiedCombiningClass*(g: var GlyphInfo, c: uint8) =
+proc setModifiedCombiningClass*(g: var GlyphInfo, c: uint8) {.inline.} =
   ## Writes the modified combining class of a mark.
   if not g.isUnicodeMark():
     return
@@ -968,11 +998,11 @@ proc modifiedCombiningClass*(g: GlyphInfo): uint8 =
   else:
     0u8
 
-proc isUnicodeSpace*(g: GlyphInfo): bool =
+proc isUnicodeSpace*(g: GlyphInfo): bool {.inline.} =
   ## True for Unicode space separators.
   g.generalCategory() == GcSpaceSeparator
 
-proc setUnicodeSpaceFallbackType*(g: var GlyphInfo, s: uint8) =
+proc setUnicodeSpaceFallbackType*(g: var GlyphInfo, s: uint8) {.inline.} =
   ## Writes the space fallback type of a space.
   if not g.isUnicodeSpace():
     return
@@ -985,19 +1015,19 @@ proc unicodeSpaceFallbackType*(g: GlyphInfo): uint8 =
   else:
     SpaceNotSpace
 
-proc isUnicodeFormat*(g: GlyphInfo): bool =
+proc isUnicodeFormat*(g: GlyphInfo): bool {.inline.} =
   ## True for Unicode format characters.
   g.generalCategory() == GcFormat
 
-proc isZwnj*(g: GlyphInfo): bool =
+proc isZwnj*(g: GlyphInfo): bool {.inline.} =
   ## True for ZWNJ.
   g.isUnicodeFormat() and (g.unicodeProps() and UnicodePropCfZwnj) != 0u16
 
-proc isZwj*(g: GlyphInfo): bool =
+proc isZwj*(g: GlyphInfo): bool {.inline.} =
   ## True for ZWJ.
   g.isUnicodeFormat() and (g.unicodeProps() and UnicodePropCfZwj) != 0u16
 
-proc isInfoVariationSelector*(g: GlyphInfo): bool =
+proc isInfoVariationSelector*(g: GlyphInfo): bool {.inline.} =
   ## True for variation selectors.
   g.generalCategory() == GcFormat and
     (g.unicodeProps() and UnicodePropCfVs) != 0u16
@@ -1015,31 +1045,31 @@ proc isInfoDefaultIgnorable*(g: GlyphInfo): bool =
   let n = g.unicodeProps() and UnicodePropIgnorable
   n != 0u16 and not g.substituted()
 
-proc clearDefaultIgnorable*(g: var GlyphInfo) =
+proc clearDefaultIgnorable*(g: var GlyphInfo) {.inline.} =
   ## Clears the default ignorable bit.
   g.setUnicodeProps(g.unicodeProps() and not UnicodePropIgnorable)
 
-proc isHidden*(g: GlyphInfo): bool =
+proc isHidden*(g: GlyphInfo): bool {.inline.} =
   ## True when the hidden bit is set.
   (g.unicodeProps() and UnicodePropHidden) != 0u16
 
-proc setContinuation*(g: var GlyphInfo, scratch: var uint32) =
+proc setContinuation*(g: var GlyphInfo, scratch: var uint32) {.inline.} =
   ## Marks a grapheme continuation.
   scratch = scratch or ScratchFlagHasContinuations
   g.setUnicodeProps(g.unicodeProps() or UnicodePropContinuation)
 
-proc clearContinuation*(g: var GlyphInfo) =
+proc clearContinuation*(g: var GlyphInfo) {.inline.} =
   ## Clears the continuation bit.
   g.setUnicodeProps(g.unicodeProps() and not UnicodePropContinuation)
 
-proc isContinuation*(g: GlyphInfo): bool =
+proc isContinuation*(g: GlyphInfo): bool {.inline.} =
   ## True for grapheme continuations.
   (g.unicodeProps() and UnicodePropContinuation) != 0u16
 
 proc guessSegmentProperties*(b: var Buffer) =
   ## Guesses script and direction from buffer content.
   if b.script.isNone:
-    for i in 0 ..< b.len:
+    for i in 0 ..< min(b.len, b.info.len):
       let s = scriptFor(b.info[i].glyphId)
       if s != Common and s != Inherited and s != Unknown:
         b.script = some(s)
@@ -1056,7 +1086,7 @@ proc guessSegmentProperties*(b: var Buffer) =
 # Internal shaping machinery
 # --------------------------------------------------------------------------
 
-proc allocateVar*(b: var Buffer, v: BufferVar) =
+proc allocateVar*(b: var Buffer, v: BufferVar) {.inline.} =
   ## Allocates packed variable bits, asserting no overlap.
   let bits = v.varBits()
   assert((b.allocatedVarBits and bits) == 0, "Variable already allocated")
@@ -1070,17 +1100,17 @@ proc tryAllocateVar*(b: var Buffer, v: BufferVar): bool =
   b.allocatedVarBits = b.allocatedVarBits or bits
   true
 
-proc deallocateVar*(b: var Buffer, v: BufferVar) =
+proc deallocateVar*(b: var Buffer, v: BufferVar) {.inline.} =
   ## Frees packed variable bits, asserting ownership.
   let bits = v.varBits()
   assert((b.allocatedVarBits and bits) == bits, "Deallocating unallocated var")
   b.allocatedVarBits = b.allocatedVarBits and not bits
 
-proc indexFailed*(b: var Buffer) =
+proc indexFailed*(b: var Buffer) {.inline.} =
   ## Marks the buffer failed from an out of range index.
   b.successful = false
 
-proc infoSliceMut*(b: var Buffer): var seq[GlyphInfo] =
+proc infoSliceMut*(b: var Buffer): var seq[GlyphInfo] {.inline.} =
   ## Mutable access to glyph storage.
   b.info
 
@@ -1091,7 +1121,7 @@ proc cur*(b: var Buffer, i: int): ptr GlyphInfo =
     return nil
   addr b.info[at]
 
-proc curPosMut*(b: var Buffer): ptr GlyphPosition =
+proc curPosMut*(b: var Buffer): ptr GlyphPosition {.inline.} =
   ## Pointer to the position at idx, nil when out of range.
   if b.idx < 0 or b.idx >= b.pos.len:
     return nil
@@ -1100,7 +1130,7 @@ proc curPosMut*(b: var Buffer): ptr GlyphPosition =
 proc prev*(b: var Buffer): ptr GlyphInfo =
   ## Pointer to the last emitted glyph, nil when empty.
   let at = b.outLen - 1
-  if b.outLen == 0:
+  if at < 0:
     return nil
   if b.haveSeparateOutput:
     if at >= b.outInfo.len:
@@ -1110,7 +1140,7 @@ proc prev*(b: var Buffer): ptr GlyphInfo =
     return nil
   addr b.info[at]
 
-proc prevMut*(b: var Buffer): ptr GlyphInfo =
+proc prevMut*(b: var Buffer): ptr GlyphInfo {.inline.} =
   ## Mutable pointer to the last emitted glyph.
   b.prev()
 
@@ -1181,11 +1211,11 @@ proc copyOutToInfos(b: var Buffer, src, dst, count: int) =
     for i in countdown(count - 1, 0):
       b.info[dst + i] = b.info[src + i]
 
-proc backtrackLen*(b: Buffer): int =
+proc backtrackLen*(b: Buffer): int {.inline.} =
   ## Emitted length available for backtrack matching.
   if b.haveOutput: b.outLen else: b.idx
 
-proc lookaheadLen*(b: Buffer): int =
+proc lookaheadLen*(b: Buffer): int {.inline.} =
   ## Remaining length available for lookahead matching.
   b.len - b.idx
 
@@ -1242,6 +1272,9 @@ proc sync*(b: var Buffer): bool =
   if b.haveSeparateOutput:
     swap(b.info, b.outInfo)
     b.haveSeparateOutput = false
+    # Output storage grows on its own; keep positions as large.
+    if b.pos.len < b.info.len:
+      b.pos.setLen(b.info.len)
   b.len = b.outLen
   b.haveOutput = false
   b.outLen = 0
@@ -1262,7 +1295,8 @@ proc clearPositions*(b: var Buffer) =
   b.havePositions = true
   b.outLen = 0
   b.haveSeparateOutput = false
-  for i in 0 ..< b.pos.len:
+  # Slots past len are capacity; every path that grows len writes them.
+  for i in 0 ..< min(b.len, b.pos.len):
     b.pos[i] = GlyphPosition()
 
 proc makeRoomFor(b: var Buffer, numIn, numOut: int): bool =
@@ -1300,9 +1334,11 @@ proc setOutGlyph(b: var Buffer, at: int, glyphIndex: uint32) =
 
 proc replaceGlyphs*(b: var Buffer, numIn, numOut: int, glyphData: openArray[uint32]) =
   ## Replaces input glyphs with new output glyphs.
+  if numIn < 0 or b.idx < 0 or b.idx + numIn > b.len:
+    b.indexFailed()
+    return
   if not b.makeRoomFor(numIn, numOut):
     return
-  assert(b.idx + numIn <= b.len)
   b.mergeClusters(b.idx, b.idx + numIn)
   if b.idx >= b.info.len or glyphData.len < numOut:
     b.indexFailed()
@@ -1386,7 +1422,7 @@ proc nextGlyphs*(b: var Buffer, n: int) =
     b.outLen += n
   b.idx += n
 
-proc skipGlyph*(b: var Buffer) =
+proc skipGlyph*(b: var Buffer) {.inline.} =
   ## Advances past one glyph without staging.
   b.idx += 1
 
@@ -1399,11 +1435,12 @@ proc setMasks*(b: var Buffer, value, mask: Mask, clusterStart, clusterEnd: uint3
   b.maxOps -= b.len
   if b.maxOps < 0:
     b.successful = false
+  let n = min(b.len, b.info.len)
   if clusterStart == 0 and clusterEnd == high(uint32):
-    for i in 0 ..< b.len:
+    for i in 0 ..< n:
       b.info[i].mask = (b.info[i].mask and notMask) or v
     return
-  for i in 0 ..< b.len:
+  for i in 0 ..< n:
     if clusterStart <= b.info[i].cluster and b.info[i].cluster < clusterEnd:
       b.info[i].mask = (b.info[i].mask and notMask) or v
 
@@ -1433,11 +1470,12 @@ proc tryMergeClusters*(b: var Buffer, start, stop: int): bool =
     cluster = min(cluster, b.info[i].cluster)
   var s = start
   var e = stop
+  let n = min(b.len, b.info.len)
   if cluster != b.info[e - 1].cluster:
-    while e < b.len and b.info[e - 1].cluster == b.info[e].cluster:
+    while e < n and b.info[e - 1].cluster == b.info[e].cluster:
       inc e
   if cluster != b.info[s].cluster:
-    while b.idx < s and b.info[s - 1].cluster == b.info[s].cluster:
+    while s > 0 and b.idx < s and b.info[s - 1].cluster == b.info[s].cluster:
       dec s
   let startCluster = b.info[s].cluster
   if b.idx == s and startCluster != cluster:
@@ -1524,8 +1562,8 @@ proc tryMergeOutClusters*(b: var Buffer, start, stop: int): bool =
     let (okEnd, endCluster) = b.outClusterAt(e - 1)
     if not okEnd:
       return false
-    var k = b.idx
-    while k < b.len:
+    var k = max(b.idx, 0)
+    while k < b.len and k < b.info.len:
       if b.info[k].cluster != endCluster:
         break
       setCluster(b.info[k], cluster, 0)
@@ -1539,7 +1577,7 @@ proc tryMergeOutClusters*(b: var Buffer, start, stop: int): bool =
     inc i
   true
 
-proc deleteGlyph*(b: var Buffer) =
+proc deleteGlyph*(b: var Buffer) {.inline.} =
   ## Deletes the current glyph, merging its cluster.
   if not b.mergeDeletedCluster():
     b.indexFailed()
@@ -1552,7 +1590,8 @@ proc mergeDeletedCluster*(b: var Buffer): bool =
   let cluster = b.info[b.idx].cluster
   let mask = b.info[b.idx].mask
   let nextCluster =
-    if b.idx + 1 < b.len: some(b.info[b.idx + 1].cluster)
+    if b.idx + 1 < b.len and b.idx + 1 < b.info.len:
+      some(b.info[b.idx + 1].cluster)
     else: none(uint32)
   let prevCluster =
     if b.outLen == 0: none(uint32)
@@ -1585,12 +1624,13 @@ proc deleteGlyphsInplace*(b: var Buffer,
     filter: proc(g: GlyphInfo): bool {.closure.}) =
   ## Deletes matching glyphs in place, fixing survivor clusters.
   var j = 0
-  for i in 0 ..< b.len:
+  let n = min(b.len, b.info.len)
+  for i in 0 ..< n:
     let info = b.info[i]
     if filter(info):
       let cluster = info.cluster
       let mask = info.mask
-      if i + 1 < b.len and b.info[i + 1].cluster == cluster:
+      if i + 1 < n and b.info[i + 1].cluster == cluster:
         continue
       if j != 0:
         let oldCluster =
@@ -1603,7 +1643,7 @@ proc deleteGlyphsInplace*(b: var Buffer,
               break
             setCluster(b.info[k], cluster, mask)
         continue
-      if i + 1 < b.len:
+      if i + 1 < n:
         b.mergeClusters(i, i + 2)
       continue
     if j != i:
@@ -1625,18 +1665,18 @@ proc safeToInsertTatweelRange*(b: var Buffer, start, stop: Option[int]) =
     return
   b.setGlyphFlagsRange(SafeToInsertTatweel, start, stop, some(true), none(bool))
 
-proc unsafeToConcatRange*(b: var Buffer, start, stop: Option[int]) =
+proc unsafeToConcatRange*(b: var Buffer, start, stop: Option[int]) {.inline.} =
   ## Marks a range unsafe to concat across when produced.
   if not b.flags.contains(ProduceUnsafeToConcat):
     return
   b.setGlyphFlagsRange(UnsafeToConcat, start, stop, some(false), none(bool))
 
-proc unsafeToBreakFromOutbuffer*(b: var Buffer, start, stop: Option[int]) =
+proc unsafeToBreakFromOutbuffer*(b: var Buffer, start, stop: Option[int]) {.inline.} =
   ## Marks an output range unsafe to break and concat across.
   b.setGlyphFlagsRange(UnsafeToBreak or UnsafeToConcat, start, stop, some(true),
     some(true))
 
-proc unsafeToConcatFromOutbuffer*(b: var Buffer, start, stop: Option[int]) =
+proc unsafeToConcatFromOutbuffer*(b: var Buffer, start, stop: Option[int]) {.inline.} =
   ## Marks an output range unsafe to concat across when produced.
   if not b.flags.contains(ProduceUnsafeToConcat):
     return
@@ -1661,6 +1701,9 @@ proc setGlyphFlagsRange*(b: var Buffer, flags: GlyphFlags, start, stop: Option[i
 proc setGlyphFlagsImpl*(b: var Buffer, mask: uint32, start, stop: int,
     interior, fromOutBuffer: bool) =
   ## Applies a flag mask over input or output storage.
+  if start < 0 or b.idx < 0:
+    b.indexFailed()
+    return
   if not fromOutBuffer or not b.haveOutput:
     if not interior:
       for i in start ..< min(stop, b.info.len):
@@ -1669,8 +1712,9 @@ proc setGlyphFlagsImpl*(b: var Buffer, mask: uint32, start, stop: int,
       let cluster = b.infosFindMinCluster(b.info, start, stop, none(uint32))
       b.infosSetGlyphFlags(false, start, stop, cluster, mask)
   else:
-    assert(start <= b.outLen)
-    assert(b.idx <= stop)
+    if start < 0 or start > b.outLen or b.idx > stop:
+      b.indexFailed()
+      return
     if not interior:
       for i in start ..< b.outLen:
         let slot = b.outAt(i)
@@ -1698,7 +1742,7 @@ proc infosFindMinCluster*(b: Buffer, infos: seq[GlyphInfo], start, stop: int,
     cluster: Option[uint32]): uint32 =
   ## Finds the minimum cluster over a range.
   result = cluster.get(high(uint32))
-  if start == stop:
+  if start >= stop:
     return
   if start < 0 or stop > infos.len:
     return
@@ -1724,12 +1768,16 @@ proc infosSetGlyphFlags*(b: var Buffer, outInfos: bool, start, stop: int,
 proc moveTo*(b: var Buffer, i: int): bool =
   ## Moves the shaping cursor, shuffling staged output as needed.
   if not b.haveOutput:
-    assert(i <= b.len)
+    if i < 0 or i > b.len:
+      b.indexFailed()
+      return false
     b.idx = i
     return true
   if not b.successful:
     return false
-  assert(i <= b.outLen + (b.len - b.idx))
+  if i < 0 or i > b.outLen + (b.len - b.idx):
+    b.indexFailed()
+    return false
   if b.outLen < i:
     let count = i - b.outLen
     if not b.makeRoomFor(count, count):
@@ -1745,7 +1793,9 @@ proc moveTo*(b: var Buffer, i: int): bool =
     let count = b.outLen - i
     if b.idx < count and not b.shiftForward(count - b.idx):
       return false
-    assert(b.idx >= count)
+    if b.idx < count:
+      b.indexFailed()
+      return false
     b.maxOps -= count
     if b.maxOps < 0:
       b.successful = false
@@ -1758,6 +1808,9 @@ proc moveTo*(b: var Buffer, i: int): bool =
 proc shiftForward*(b: var Buffer, count: int): bool =
   ## Shifts input forward to make room for staged output.
   assert(b.haveOutput)
+  if count < 0 or b.idx < 0 or b.idx > b.len:
+    b.indexFailed()
+    return false
   if not b.ensure(b.len + count):
     return false
   b.maxOps -= (b.len - b.idx)
@@ -1778,6 +1831,9 @@ proc sort*(b: var Buffer, start, stop: int,
     cmp: proc(a, bb: GlyphInfo): bool {.closure.}) =
   ## Stable insertion sort merging clusters as items move.
   assert(not b.havePositions)
+  if start < 0:
+    b.indexFailed()
+    return
   for i in start + 1 ..< stop:
     if i >= b.info.len:
       b.indexFailed()
@@ -1806,7 +1862,7 @@ proc enter*(b: var Buffer) =
   b.maxLen = max(b.len * MaxLenFactor, MaxLenMin)
   b.maxOps = max(b.len * MaxOpsFactor, MaxOpsMin)
 
-proc leave*(b: var Buffer) =
+proc leave*(b: var Buffer) {.inline.} =
   ## Closes a shaping pass, restoring default limits.
   b.maxLen = MaxLenDefault
   b.maxOps = MaxOpsDefault
@@ -1819,27 +1875,27 @@ proc allocateLigId*(b: var Buffer): uint8 =
     ligId = b.allocateLigId()
   ligId
 
-proc allocateUnicodeVars*(b: var Buffer) =
+proc allocateUnicodeVars*(b: var Buffer) {.inline.} =
   ## Allocates the Unicode property variable.
   b.allocateVar(UnicodePropsVar)
 
-proc deallocateUnicodeVars*(b: var Buffer) =
+proc deallocateUnicodeVars*(b: var Buffer) {.inline.} =
   ## Frees the Unicode property variable.
   b.deallocateVar(UnicodePropsVar)
 
-proc allocateGsubGposVars*(b: var Buffer) =
+proc allocateGsubGposVars*(b: var Buffer) {.inline.} =
   ## Allocates GSUB and GPOS packed variables.
   b.allocateVar(LigPropsVar)
   b.allocateVar(GlyphPropsVar)
 
-proc deallocateGsubGposVars*(b: var Buffer) =
+proc deallocateGsubGposVars*(b: var Buffer) {.inline.} =
   ## Frees GSUB and GPOS packed variables.
   b.deallocateVar(LigPropsVar)
   b.deallocateVar(GlyphPropsVar)
 
 proc nextSyllable*(b: Buffer, start: int, maxSyllableLength: int = 64): int =
   ## Finds the end of the syllable starting at start.
-  if start >= b.len:
+  if start < 0 or start >= b.len:
     return start
   let stop = start + min(b.len - start, maxSyllableLength)
   if start >= b.info.len:
@@ -1857,27 +1913,27 @@ proc nextSyllable*(b: Buffer, start: int, maxSyllableLength: int = 64): int =
 const IsLigBase* = 0x10u8
     ## Ligature base marker bit.
 
-proc setLigPropsForLigature*(g: var GlyphInfo, ligId, ligNumComps: uint8) =
+proc setLigPropsForLigature*(g: var GlyphInfo, ligId, ligNumComps: uint8) {.inline.} =
   ## Tags a ligature base with its id and component count.
   g.setLigProps((ligId shl 5) or IsLigBase or (ligNumComps and 0x0Fu8))
 
-proc setLigPropsForMark*(g: var GlyphInfo, ligId, ligComp: uint8) =
+proc setLigPropsForMark*(g: var GlyphInfo, ligId, ligComp: uint8) {.inline.} =
   ## Tags a mark with its ligature id and component.
   g.setLigProps((ligId shl 5) or (ligComp and 0x0Fu8))
 
-proc setLigPropsForComponent*(g: var GlyphInfo, comp: uint8) =
+proc setLigPropsForComponent*(g: var GlyphInfo, comp: uint8) {.inline.} =
   ## Tags a multiple substitution component.
   g.setLigPropsForMark(0, comp)
 
-proc ligId*(g: GlyphInfo): uint8 =
+proc ligId*(g: GlyphInfo): uint8 {.inline.} =
   ## Reads the ligature id.
   g.ligProps() shr 5
 
-proc ligatedInternal*(g: GlyphInfo): bool =
+proc ligatedInternal*(g: GlyphInfo): bool {.inline.} =
   ## True when the glyph is a ligature base.
   (g.ligProps() and IsLigBase) != 0
 
-proc ligComp*(g: GlyphInfo): uint8 =
+proc ligComp*(g: GlyphInfo): uint8 {.inline.} =
   ## Reads the ligature component index.
   if g.ligatedInternal(): 0u8 else: g.ligProps() and 0x0Fu8
 
@@ -1888,15 +1944,15 @@ proc ligNumComps*(g: GlyphInfo): uint8 =
   else:
     1u8
 
-proc isBaseGlyph*(g: GlyphInfo): bool =
+proc isBaseGlyph*(g: GlyphInfo): bool {.inline.} =
   ## True for base glyphs.
   (g.glyphProps() and GlyphPropBaseGlyph) != 0
 
-proc isLigature*(g: GlyphInfo): bool =
+proc isLigature*(g: GlyphInfo): bool {.inline.} =
   ## True for ligature glyphs.
   (g.glyphProps() and GlyphPropLigature) != 0
 
-proc isMarkGlyph*(g: GlyphInfo): bool =
+proc isMarkGlyph*(g: GlyphInfo): bool {.inline.} =
   ## True for mark glyphs.
   (g.glyphProps() and GlyphPropMark) != 0
 
@@ -1904,24 +1960,24 @@ proc substituted*(g: GlyphInfo): bool =
   ## True once a glyph was substituted.
   (g.glyphProps() and GlyphPropSubstituted) != 0
 
-proc ligated*(g: GlyphInfo): bool =
+proc ligated*(g: GlyphInfo): bool {.inline.} =
   ## True for ligated glyphs.
   (g.glyphProps() and GlyphPropLigated) != 0
 
-proc multiplied*(g: GlyphInfo): bool =
+proc multiplied*(g: GlyphInfo): bool {.inline.} =
   ## True for multiplied glyphs.
   (g.glyphProps() and GlyphPropMultiplied) != 0
 
-proc ligatedAndDidntMultiply*(g: GlyphInfo): bool =
+proc ligatedAndDidntMultiply*(g: GlyphInfo): bool {.inline.} =
   ## True for ligated glyphs that were not multiplied.
   g.ligated() and not g.multiplied()
 
-proc clearLigatedAndMultiplied*(g: var GlyphInfo) =
+proc clearLigatedAndMultiplied*(g: var GlyphInfo) {.inline.} =
   ## Clears ligated and multiplied bits.
   g.setGlyphProps(g.glyphProps() and not
     (GlyphPropLigated or GlyphPropMultiplied))
 
-proc ligNumCompsInLigation*(g: GlyphInfo): uint8 =
+proc ligNumCompsInLigation*(g: GlyphInfo): uint8 {.inline.} =
   ## Component count used while ligating.
   if g.multiplied() and g.ligComp() != 0: 0u8 else: g.ligNumComps()
 
@@ -1998,6 +2054,9 @@ proc serialize*(b: Buffer, flags: SerializeFlags): string =
   if result.len > 0:
     result.add("]")
 
-proc `$`*(b: Buffer): string =
+proc `$`*(b: Buffer): string {.inline.} =
   ## Summarizes the buffer for debugging.
   fmt"Buffer(contentType={b.contentType}, direction={b.direction}, len={b.len})"
+
+when uncheckedShaping:
+  {.pop.}

@@ -65,7 +65,7 @@ const
   PosSmvd* = 13u8
   PosEnd* = 14u8
 
-proc combineCatPos(s, m: uint8): uint16 =
+proc combineCatPos(s, m: uint8): uint16 {.inline.} =
   # Packs category and position into one lookup key.
   uint16(s) or (uint16(m) shl 8)
 
@@ -175,7 +175,7 @@ const
     5, 37, 31, 12, 2, 23, 37, 22,
   ]
 
-proc indicB4(a: openArray[uint8], i: int): uint8 =
+proc indicB4(a: openArray[uint8], i: int): uint8 {.inline.} =
   # Reads one packed table nibble.
   uint8((uint32(a[i shr 1]) shr uint32((i and 1) shl 2)) and 15u32)
 
@@ -191,25 +191,25 @@ proc indicCategoriesIndex*(u: int): uint8 =
   else:
     37u8
 
-proc getCategories*(u: uint32): tuple[cat, pos: uint8] =
+proc getCategories*(u: uint32): tuple[cat, pos: uint8] {.inline.} =
   ## Returns the (syllabic category, position) pair for a codepoint.
   let v = IndicValues[int(indicCategoriesIndex(int(u)))]
   (uint8(v and 0xFFu16), uint8(v shr 8))
 
-proc indicCategory*(g: GlyphInfo): uint8 =
+proc indicCategory*(g: GlyphInfo): uint8 {.inline.} =
   ## Syllabic category attached during setup (otShaperCategory slot,
   ## mirroring harfrust `INDIC_CATEGORY_VAR`).
   g.otShaperCategory()
 
-proc setIndicCategory*(g: var GlyphInfo, v: uint8) =
+proc setIndicCategory*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the Indic category byte.
   g.setOtShaperCategory(v)
 
-proc indicPosition*(g: GlyphInfo): uint8 =
+proc indicPosition*(g: GlyphInfo): uint8 {.inline.} =
   ## Positional category attached during setup (otShaperAuxiliary
   ## slot, mirroring harfrust `INDIC_POSITION_VAR`).
   g.otShaperAuxiliary()
 
-proc setIndicPosition*(g: var GlyphInfo, v: uint8) =
+proc setIndicPosition*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the Indic position byte.
   g.setOtShaperAuxiliary(v)

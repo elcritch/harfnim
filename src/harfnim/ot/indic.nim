@@ -165,32 +165,32 @@ proc indicConfigFor*(script: Option[Script]): IndicConfig =
         return c
   IndicConfigs[0]
 
-proc catFlag*(c: uint8): uint32 =
+proc catFlag*(c: uint8): uint32 {.inline.} =
   ## Single category bit, zero past 31.
   if c < 32u8: 1u32 shl c else: 0u32
 
-proc isOneOf*(g: GlyphInfo, flags: uint32): bool =
+proc isOneOf*(g: GlyphInfo, flags: uint32): bool {.inline.} =
   ## Category-flag test that ignores ligated glyphs (whose stored
   ## category is stale).
   if g.ligated():
     return false
   (catFlag(g.indicCategory()) and flags) != 0u32
 
-proc isJoiner*(g: GlyphInfo): bool =
+proc isJoiner*(g: GlyphInfo): bool {.inline.} =
   ## True for joiner glyphs, ignoring ligated ones.
   g.isOneOf(catFlag(OtZwj) or catFlag(OtZwnj))
 
-proc isConsonant*(g: GlyphInfo): bool =
+proc isConsonant*(g: GlyphInfo): bool {.inline.} =
   ## True for consonant glyphs, ignoring ligated ones.
   g.isOneOf(catFlag(OtC) or catFlag(OtCs) or catFlag(OtRa) or
     catFlag(OtCm) or catFlag(OtV) or catFlag(OtPlaceholder) or
     catFlag(OtDottedCircle))
 
-proc isHalant*(g: GlyphInfo): bool =
+proc isHalant*(g: GlyphInfo): bool {.inline.} =
   ## True for halant glyphs, ignoring ligated ones.
   g.isOneOf(catFlag(OtH))
 
-proc ligatedAndDidntMultiply*(g: GlyphInfo): bool =
+proc ligatedAndDidntMultiply*(g: GlyphInfo): bool {.inline.} =
   ## True for ligated glyphs that were not multiplied.
   g.ligated() and not g.multiplied()
 
@@ -251,7 +251,7 @@ proc newIndicShapePlan*(gsub: GsubData, scriptTag, langTag: Tag,
     script: Option[Script]): IndicShapePlan =
   newIndicShapePlan(gsub, scriptTag, gsub.layoutFeatures(scriptTag, langTag), script)
 
-proc classIs(cd: ClassDef, gid: uint32, cls: uint32): bool =
+proc classIs(cd: ClassDef, gid: uint32, cls: uint32): bool {.inline.} =
   # True when the glyph holds the class.
   cd.classOf(gid) == cls
 
@@ -506,7 +506,7 @@ proc rotateInfoLeftByOne(buf: var Buffer, first, last: int): bool =
   buf.info[last] = tmp
   true
 
-proc infoInRange(buf: Buffer, i: int): bool =
+proc infoInRange(buf: Buffer, i: int): bool {.inline.} =
   # True when the index is a live glyph position.
   i >= 0 and i < buf.len and i < buf.info.len
 

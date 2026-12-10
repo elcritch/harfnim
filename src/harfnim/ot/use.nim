@@ -55,15 +55,15 @@ proc newUseShapePlan*(): UseShapePlan =
     result.topoMasks[i] = m
   result.nextBit = nextBit
 
-proc useCategory*(g: GlyphInfo): uint8 =
+proc useCategory*(g: GlyphInfo): uint8 {.inline.} =
   ## USE category attached during setup.
   g.otShaperCategory()
 
-proc setUseCategory*(g: var GlyphInfo, v: uint8) =
+proc setUseCategory*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the USE category byte.
   g.setOtShaperCategory(v)
 
-proc isHalantUse*(g: GlyphInfo): bool =
+proc isHalantUse*(g: GlyphInfo): bool {.inline.} =
   ## True for halant-like glyphs, ignoring ligated ones.
   let c = g.useCategory()
   (c == UseH or c == UseHVM or c == UseIS) and not g.ligated()
@@ -74,15 +74,15 @@ proc useCompose*(a, b: uint32): Option[uint32] =
     return none(uint32)
   composeImpl(a, b)
 
-proc preprocessUse*(buf: var Buffer) =
+proc preprocessUse*(buf: var Buffer) {.inline.} =
   ## Vowel-constraint splits on codepoints, pre-normalize.
   buf.preprocessVowelConstraints()
 
-proc catFlag(c: uint8): uint32 =
+proc catFlag(c: uint8): uint32 {.inline.} =
   ## Single category bit, zero past 31.
   if c < 32u8: 1u32 shl c else: 0u32
 
-proc catFlag64(c: uint8): uint64 =
+proc catFlag64(c: uint8): uint64 {.inline.} =
   ## Single category bit in 64-bit space.
   if c < 64u8: 1u64 shl c else: 0u64
 

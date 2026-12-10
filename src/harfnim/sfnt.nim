@@ -1,5 +1,6 @@
 import std/options
 
+import ./buildmode
 import ./buffer
 import ./draw
 import ./glyf
@@ -50,6 +51,17 @@ type
   AvarSegment* = tuple[fromV, toV: float32]
     ## Avar remapping segment.
 
+  CmapFast = object
+    # The selected cmap subtable, validated once at parse time so lookups
+    # read inside known bounds and never raise.
+    offset: int
+    format: uint16
+    count: int
+    first: uint32
+    limit: int
+    # Bytes the validated reads may touch; rechecked against the live
+    # buffer on every lookup since `SfntFont.bytes` is a public field.
+
   SfntFont* = ref object
     ## Parsed font handle. A ref so copies share the (large) table bytes
     ## instead of deep-copying megabytes per call (Nim seq `=` is a deep
@@ -98,6 +110,13 @@ type
     gdefVarStore*: VarStore
     ## GDEF item variation store.
     locaCache*: LocaCache
+    cmapFast: CmapFast
+    hmtxCount: int
+    ## Long metrics readable from hmtx: min(numHMetrics, hmtx length / 4).
+    cmapCache: array[256, uint64]
+    ## Direct-mapped `mapUnicode` results: (codepoint + 1) shl 32 or gid;
+    ## zero marks an empty slot.
+    hmtxOffset, hmtxLen: int
     ## Lazily parsed loca offsets.
     gvarHeader: Option[GvarTable]
     ## Location-independent metadata. The face owns the variation bytes.
@@ -116,7 +135,7 @@ type
     ends*: seq[int]
     ## Glyph end offsets.
 
-proc tagOf(a, b, c, d: char): uint32 =
+proc tagOf(a, b, c, d: char): uint32 {.inline.} =
   # Builds a tag from four characters.
   (uint32(uint8(a)) shl 24) or (uint32(uint8(b)) shl 16) or
     (uint32(uint8(c)) shl 8) or uint32(uint8(d))
@@ -143,32 +162,38 @@ const
   TagMvar = 0x4D564152u32
   TagGdef = 0x47444546u32
 
-proc checkBounds(bytes: openArray[uint8], off, size: int) =
+proc checkBounds(bytes: openArray[uint8], off, size: int) {.inline.} =
   # Raises FontError when the range leaves the buffer.
   if off < 0 or size < 0 or off + size > bytes.len:
     raise newException(FontError, "font data out of bounds")
 
-proc u8at(bytes: openArray[uint8], off: int): uint8 =
+proc u8at(bytes: openArray[uint8], off: int): uint8 {.inline.} =
   # Reads one byte with bounds checking.
   checkBounds(bytes, off, 1)
   bytes[off]
 
-proc readU16*(bytes: openArray[uint8], off: int): uint16 =
+proc readU16*(bytes: openArray[uint8], off: int): uint16 {.inline.} =
   ## Reads a big endian uint16 with bounds checking.
   checkBounds(bytes, off, 2)
   (uint16(bytes[off]) shl 8) or uint16(bytes[off + 1])
 
-proc readI16*(bytes: openArray[uint8], off: int): int16 =
+{.push boundChecks: off.}
+proc readU16Fast(bytes: openArray[uint8], off: int): uint16 {.inline.} =
+  # Unchecked read for offsets the caller has already validated.
+  (uint16(bytes[off]) shl 8) or uint16(bytes[off + 1])
+{.pop.}
+
+proc readI16*(bytes: openArray[uint8], off: int): int16 {.inline.} =
   ## Reads a big endian int16 with bounds checking.
   cast[int16](readU16(bytes, off))
 
-proc readU32*(bytes: openArray[uint8], off: int): uint32 =
+proc readU32*(bytes: openArray[uint8], off: int): uint32 {.inline.} =
   ## Reads a big endian uint32 with bounds checking.
   checkBounds(bytes, off, 4)
   (uint32(bytes[off]) shl 24) or (uint32(bytes[off + 1]) shl 16) or
     (uint32(bytes[off + 2]) shl 8) or uint32(bytes[off + 3])
 
-proc readU24*(bytes: openArray[uint8], off: int): uint32 =
+proc readU24*(bytes: openArray[uint8], off: int): uint32 {.inline.} =
   ## Reads a big endian uint24 with bounds checking.
   checkBounds(bytes, off, 3)
   (uint32(bytes[off]) shl 16) or (uint32(bytes[off + 1]) shl 8) or
@@ -182,11 +207,11 @@ proc readI24*(bytes: openArray[uint8], off: int): int32 =
   else:
     int32(u)
 
-proc readOffset24*(bytes: openArray[uint8], off: int): int =
+proc readOffset24*(bytes: openArray[uint8], off: int): int {.inline.} =
   ## Reads a 24 bit offset as an int.
   int(readU24(bytes, off))
 
-proc readOffset32*(bytes: openArray[uint8], off: int): int =
+proc readOffset32*(bytes: openArray[uint8], off: int): int {.inline.} =
   ## Reads a 32 bit offset as an int.
   int(readU32(bytes, off))
 
@@ -215,7 +240,7 @@ proc findTable(f: SfntFont, tag: uint32): int =
       return i
   -1
 
-proc hasTable*(f: SfntFont, tag: uint32): bool =
+proc hasTable*(f: SfntFont, tag: uint32): bool {.inline.} =
   ## True when the font holds the table.
   f.findTable(tag) >= 0
 
@@ -265,7 +290,7 @@ proc findCmap14Offset(bytes: seq[uint8], cmapOff: int): int =
       return sub
   -1
 
-proc readU24At(bytes: seq[uint8], off: int): uint32 =
+proc readU24At(bytes: seq[uint8], off: int): uint32 {.inline.} =
   # Reads an unchecked big endian uint24.
   (uint32(bytes[off]) shl 16) or (uint32(bytes[off + 1]) shl 8) or
     uint32(bytes[off + 2])
@@ -425,11 +450,11 @@ proc decodeNameBytes*(e: NameEntry): string =
         result.add(char(0xC0u32 or (cp shr 6)))
         result.add(char(0x80u32 or (cp and 0x3Fu32)))
 
-proc fixedToFloat*(v: int32): float32 =
+proc fixedToFloat*(v: int32): float32 {.inline.} =
   ## Converts 16.16 fixed point to float.
   float32(v) / 65536.0f32
 
-proc f2dot14ToFloat*(v: int16): float32 =
+proc f2dot14ToFloat*(v: int16): float32 {.inline.} =
   ## Converts 2.14 fixed point to float.
   float32(v) / 16384.0f32
 
@@ -527,6 +552,121 @@ proc applyAvarMap*(segments: seq[AvarSegment], v: float32): float32 =
       return t0 + t * (t1 - t0)
   segments[^1].toV
 
+proc prepareCmapFast(bytes: openArray[uint8], off: int): CmapFast =
+  # Validates the selected subtable; offset -1 when it cannot be used.
+  result.offset = -1
+  if off < 0 or off + 4 > bytes.len:
+    return
+  let format = readU16(bytes, off)
+  case format
+  of 0u16:
+    if off + 262 <= bytes.len:
+      result = CmapFast(offset: off, format: format, limit: off + 262)
+  of 4u16:
+    if off + 8 > bytes.len:
+      return
+    let segCount = int(readU16(bytes, off + 6)) div 2
+    if segCount > 0 and off + 16 + segCount * 8 <= bytes.len:
+      result = CmapFast(offset: off, format: format, count: segCount,
+        limit: off + 16 + segCount * 8)
+  of 6u16:
+    if off + 12 > bytes.len:
+      return
+    let first = uint32(readU16(bytes, off + 8))
+    let count = int(readU16(bytes, off + 10))
+    if off + 12 + count * 2 <= bytes.len:
+      result = CmapFast(offset: off, format: format, count: count, first: first,
+        limit: off + 12 + count * 2)
+  of 10u16:
+    if off + 16 > bytes.len:
+      return
+    let first = readU32(bytes, off + 8)
+    let count = int(readU32(bytes, off + 12))
+    if off + 16 + count * 2 <= bytes.len:
+      result = CmapFast(offset: off, format: format, count: count, first: first,
+        limit: off + 16 + count * 2)
+  of 12u16, 13u16:
+    if off + 16 > bytes.len:
+      return
+    let count = int(readU32(bytes, off + 12))
+    if off + 16 + count * 12 <= bytes.len:
+      result = CmapFast(offset: off, format: format, count: count,
+        limit: off + 16 + count * 12)
+  else:
+    discard
+
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
+# Hot lookups: every read below stays inside ranges validated by
+# `prepareCmapFast` or checked explicitly, so they never raise.
+
+template be16(bytes: openArray[uint8], off: int): uint16 =
+  (uint16(bytes[off]) shl 8) or uint16(bytes[off + 1])
+
+template be32(bytes: openArray[uint8], off: int): uint32 =
+  (uint32(bytes[off]) shl 24) or (uint32(bytes[off + 1]) shl 16) or
+    (uint32(bytes[off + 2]) shl 8) or uint32(bytes[off + 3])
+
+proc cmapFastLookup(bytes: openArray[uint8], cm: CmapFast, cp: uint32): uint32 =
+  # Maps through the validated subtable; 0 when unmapped.
+  let off = cm.offset
+  case cm.format
+  of 0u16:
+    if cp > 0xFFu32: 0u32
+    else: uint32(bytes[off + 6 + int(cp)])
+  of 4u16:
+    if cp > 0xFFFFu32:
+      return 0u32
+    let segCount = cm.count
+    let endBase = off + 14
+    var lo = 0
+    var hi = segCount
+    while lo < hi:
+      let mid = (lo + hi) shr 1
+      if uint32(be16(bytes, endBase + mid * 2)) < cp:
+        lo = mid + 1
+      else:
+        hi = mid
+    if lo >= segCount:
+      return 0u32
+    let seg = lo
+    let startBase = endBase + segCount * 2 + 2
+    let start = uint32(be16(bytes, startBase + seg * 2))
+    if cp < start:
+      return 0u32
+    let delta = uint32(be16(bytes, startBase + segCount * 2 + seg * 2))
+    let rangeBase = startBase + segCount * 4
+    let rangeOff = int(be16(bytes, rangeBase + seg * 2))
+    if rangeOff == 0:
+      return (cp + delta) and 0xFFFFu32
+    let p = rangeBase + seg * 2 + rangeOff + int(cp - start) * 2
+    if p + 2 > bytes.len:
+      return 0u32
+    let raw = uint32(be16(bytes, p))
+    if raw == 0u32: 0u32 else: (raw + delta) and 0xFFFFu32
+  of 6u16, 10u16:
+    if cp < cm.first or cp - cm.first >= uint32(cm.count):
+      return 0u32
+    let base = off + (if cm.format == 6u16: 12 else: 16)
+    uint32(be16(bytes, base + int(cp - cm.first) * 2))
+  of 12u16, 13u16:
+    var lo = 0
+    var hi = cm.count
+    while lo < hi:
+      let mid = (lo + hi) shr 1
+      let base = off + 16 + mid * 12
+      if cp < be32(bytes, base):
+        hi = mid
+      elif cp > be32(bytes, base + 4):
+        lo = mid + 1
+      else:
+        let glyph = be32(bytes, base + 8)
+        return if cm.format == 12u16: glyph + (cp - be32(bytes, base)) else: glyph
+    0u32
+  else:
+    0u32
+
+{.pop.}
+
 proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
   # Parses one face from raw bytes, handling TTC collections.
   if bytes.len < 12:
@@ -570,6 +710,11 @@ proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
   if not hhea.ok or hhea.len < 36:
     raise newException(FontError, "missing or short hhea table")
   result.numHMetrics = u16be(bytes, hhea.offset + 34)
+  let hmtx = result.tableData(TagHmtx)
+  if hmtx.ok:
+    result.hmtxOffset = hmtx.offset
+    result.hmtxLen = hmtx.len
+    result.hmtxCount = min(int(result.numHMetrics), hmtx.len div 4)
   let vhea = result.tableData(TagVhea)
   if vhea.ok and vhea.len >= 36:
     result.hasVMetrics = true
@@ -579,6 +724,7 @@ proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
     let (sub, sym) = parseCmapSelection(bytes, cmap.offset)
     result.cmapOffset = sub
     result.isSymbol = sym
+    result.cmapFast = prepareCmapFast(bytes, sub)
     result.cmap14Offset = findCmap14Offset(bytes, cmap.offset)
   else:
     result.cmap14Offset = -1
@@ -653,19 +799,19 @@ proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
     result.gvarHeader = some(parseGvarHeader(bytes, gvar.offset, gvar.len))
   result.bytes = move(bytes)
 
+proc copyBytes(data: openArray[uint8]): seq[uint8] =
+  # One bulk copy of the caller's bytes; the font owns its copy.
+  result = newSeqUninit[uint8](data.len)
+  if data.len > 0:
+    copyMem(addr result[0], unsafeAddr data[0], data.len)
+
 proc parseFont*(data: openArray[uint8], faceIndex: int = 0): SfntFont =
   ## Parses a font from bytes, selecting a collection face by index.
-  var bytes = newSeq[uint8](data.len)
-  for i, b in data:
-    bytes[i] = b
-  parseFontData(bytes, faceIndex)
+  parseFontData(copyBytes(data), faceIndex)
 
 proc parseFontString*(data: string, faceIndex: int = 0): SfntFont =
   ## Parses a font from a string, selecting a collection face by index.
-  var bytes = newSeq[uint8](data.len)
-  for i, c in data:
-    bytes[i] = uint8(c)
-  parseFontData(bytes, faceIndex)
+  parseFontData(copyBytes(data.toOpenArrayByte(0, data.high)), faceIndex)
 
 proc cmapFormat4Map(bytes: seq[uint8], off: int, cp: uint32): Option[uint32] =
   # Maps through a format 4 segment subtable.
@@ -734,6 +880,9 @@ proc cmapMapUncached(f: SfntFont, cp: uint32): Option[uint32] =
   # Maps through the selected subtable without caching.
   if f.cmapOffset < 0:
     return none(uint32)
+  if f.cmapFast.offset == f.cmapOffset and f.cmapFast.limit <= f.bytes.len:
+    let gid = cmapFastLookup(f.bytes, f.cmapFast, cp)
+    return if gid == 0u32: none(uint32) else: some(gid)
   let bytes = f.bytes
   let off = f.cmapOffset
   let format = u16be(bytes, off)
@@ -768,8 +917,29 @@ proc cmapMapUncached(f: SfntFont, cp: uint32): Option[uint32] =
   else:
     none(uint32)
 
+proc mapUnicodeUncached(f: SfntFont, cp: uint32): Option[GlyphId]
+
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 proc mapUnicode*(f: SfntFont, cp: uint32): Option[GlyphId] =
   ## Maps a codepoint, with symbol font fallback.
+  if cp >= 0xFFFFFFFFu32:
+    return mapUnicodeUncached(f, cp)
+  let slot = int(cp and 255u32)
+  let entry = f.cmapCache[slot]
+  if (entry shr 32) == uint64(cp) + 1:
+    let gid = uint32(entry and 0xFFFFFFFFu64)
+    return if gid == 0u32: none(GlyphId) else: some(newGlyphId(gid))
+  result = mapUnicodeUncached(f, cp)
+  let gid = if result.isSome: result.get.value else: 0u32
+  f.cmapCache[slot] = ((uint64(cp) + 1) shl 32) or uint64(gid)
+when uncheckedShaping:
+  {.pop.}
+
+proc mapUnicodeUncached(f: SfntFont, cp: uint32): Option[GlyphId] =
+  # Maps a codepoint, with symbol font fallback, bypassing the cache.
   let direct = cmapMapUncached(f, cp)
   if direct.isSome:
     return some(newGlyphId(direct.get))
@@ -816,33 +986,42 @@ proc fontName*(f: SfntFont, nameID: uint16, platformID = 3u16,
       return some(decodeNameBytes(e))
   none(string)
 
+when uncheckedShaping:
+  {.push checks: off.}
 proc hAdvanceRaw(f: SfntFont, gid: uint32): tuple[adv: uint16, lsb: int16] =
-  # Reads raw horizontal metrics with metric count fallback.
-  let hmtx = f.tableData(TagHmtx)
-  if not hmtx.ok:
-    raise newException(FontError, "missing hmtx table")
-  let bytes = f.bytes
-  let n = int(f.numHMetrics)
+  # Reads raw horizontal metrics with metric count fallback. Missing or
+  # short tables yield zero metrics instead of raising while shaping.
+  let off = f.hmtxOffset
+  let n = min(int(f.numHMetrics), f.hmtxLen div 4)
+  if n <= 0 or off < 0 or off + f.hmtxLen > f.bytes.len:
+    return (0u16, 0i16)
   let g = int(gid)
-  if n <= 0:
-    raise newException(FontError, "no horizontal metrics")
   if g < n:
-    let base = hmtx.offset + g * 4
-    (u16be(bytes, base), i16be(bytes, base + 2))
+    let base = off + g * 4
+    (readU16Fast(f.bytes, base), cast[int16](readU16Fast(f.bytes, base + 2)))
   else:
-    let base = hmtx.offset + (n - 1) * 4
-    let adv = u16be(bytes, base)
-    let lsbOff = hmtx.offset + n * 4 + (g - n) * 2
+    let adv = readU16Fast(f.bytes, off + (n - 1) * 4)
+    let lsbOff = off + n * 4 + (g - n) * 2
     let lsb =
-      if lsbOff + 2 <= hmtx.offset + hmtx.len: i16be(bytes, lsbOff)
+      if lsbOff + 2 <= off + f.hmtxLen: cast[int16](readU16Fast(f.bytes, lsbOff))
       else: 0i16
     (adv, lsb)
+when uncheckedShaping:
+  {.pop.}
 
-proc hAdvance*(f: SfntFont, gid: uint32): int32 =
-  ## Returns the horizontal advance in font units.
-  int32(hAdvanceRaw(f, gid).adv)
+{.push boundChecks: off.}
+proc hAdvance*(f: SfntFont, gid: uint32): int32 {.inline.} =
+  ## Returns the horizontal advance in font units. Glyphs past the long
+  ## metrics reuse the last advance; missing metrics yield zero.
+  let n = f.hmtxCount
+  let off = f.hmtxOffset
+  if n <= 0 or off < 0 or off + n * 4 > f.bytes.len:
+    return 0i32
+  let base = off + min(int(gid), n - 1) * 4
+  int32((uint16(f.bytes[base]) shl 8) or uint16(f.bytes[base + 1]))
+{.pop.}
 
-proc hSideBearing*(f: SfntFont, gid: uint32): int32 =
+proc hSideBearing*(f: SfntFont, gid: uint32): int32 {.inline.} =
   ## Returns the horizontal side bearing in font units.
   int32(hAdvanceRaw(f, gid).lsb)
 
@@ -882,15 +1061,15 @@ proc hheaMetric(f: SfntFont, at: int): int32 =
     return 0i32
   int32(readI16(f.bytes, hhea.offset + at))
 
-proc hheaAscender*(f: SfntFont): int32 =
+proc hheaAscender*(f: SfntFont): int32 {.inline.} =
   ## Horizontal ascender in font units.
   f.hheaMetric(4)
 
-proc hheaDescender*(f: SfntFont): int32 =
+proc hheaDescender*(f: SfntFont): int32 {.inline.} =
   ## Horizontal descender in font units.
   f.hheaMetric(6)
 
-proc hheaLineGap*(f: SfntFont): int32 =
+proc hheaLineGap*(f: SfntFont): int32 {.inline.} =
   ## Horizontal line gap in font units.
   f.hheaMetric(8)
 
@@ -903,15 +1082,15 @@ proc vheaMetric(f: SfntFont, at: int): int32 =
     return 0i32
   int32(readI16(f.bytes, vhea.offset + at))
 
-proc vheaAscender*(f: SfntFont): int32 =
+proc vheaAscender*(f: SfntFont): int32 {.inline.} =
   ## Vertical ascender in font units, 0 without vhea.
   f.vheaMetric(4)
 
-proc vheaDescender*(f: SfntFont): int32 =
+proc vheaDescender*(f: SfntFont): int32 {.inline.} =
   ## Vertical descender in font units, 0 without vhea.
   f.vheaMetric(6)
 
-proc vheaLineGap*(f: SfntFont): int32 =
+proc vheaLineGap*(f: SfntFont): int32 {.inline.} =
   ## Vertical line gap in font units, 0 without vhea.
   f.vheaMetric(8)
 
@@ -1038,7 +1217,7 @@ proc numFaces*(data: openArray[uint8]): int =
 # Outlines (glyf / CFF)
 # ---------------------------------------------------------------------------
 
-proc hasGvar*(f: SfntFont): bool =
+proc hasGvar*(f: SfntFont): bool {.inline.} =
   ## True when the font holds a gvar table.
   f.tableData(TagGvar).ok
 

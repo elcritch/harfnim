@@ -368,7 +368,7 @@ proc pairedClose(openCp: uint32): tuple[ok: bool, closeCp: uint32] =
       return (true, b.closeCp)
   (false, 0u32)
 
-proc bracketOpen(cp: uint32): bool =
+proc bracketOpen(cp: uint32): bool {.inline.} =
   # True when some pair opens with this code point.
   pairedClose(cp).ok
 
@@ -431,7 +431,7 @@ proc strongDir(t: BidiClass): tuple[ok: bool, dir: BidiClass] =
   else:
     (false, BidiL)
 
-proc isNI(t: BidiClass): bool =
+proc isNI(t: BidiClass): bool {.inline.} =
   # Neutral or isolate formatting (UAX #9 Table 3).
   t in {BidiB, BidiS, BidiWS, BidiON, BidiFSI, BidiLRI, BidiRLI, BidiPDI}
 
@@ -571,7 +571,7 @@ proc encodeBidiCp(cp: uint32): string =
     result[2] = char(0x80u32 or ((cp shr 6) and 0x3Fu32))
     result[3] = char(0x80u32 or (cp and 0x3Fu32))
 
-proc isAttachable(cp: uint32): bool =
+proc isAttachable(cp: uint32): bool {.inline.} =
   # True for marks, ZWJ, and variation selectors merged into runs.
   generalCategoryFor(cp).isMark() or cp == 0x200Du32 or
     isVariationSelector(cp)
@@ -665,7 +665,7 @@ proc bidiLevels*(codepoints: openArray[uint32], base = bdAuto): BidiLevels =
     result.levels[index] = level
     inc index
 
-proc visualRuns*(text: string, base: BaseDirection): VisualText =
+proc visualRuns*(text: string, base: BaseDirection): VisualText {.inline.} =
   ## Shapes one pre-split paragraph into visual runs in display order.
   ## Callers split paragraphs and lines first; B and S handling past
   ## the trailing L1 reset is out of scope. X9-removed codes never

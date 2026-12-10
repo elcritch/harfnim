@@ -10,6 +10,7 @@
 
 import std/options
 
+import ./buildmode
 import ./aat/morx
 import ./buffer
 import ./direction
@@ -41,6 +42,13 @@ export buffer
 export feature
 export font
 export tag
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 type
   ShapePlan* = object
@@ -134,9 +142,14 @@ proc insertDottedCircle(b: var Buffer) =
 proc setBaseAdvances(b: var Buffer, sf: ShaperFont) =
   # Sets base advances from scaled font metrics.
   if b.direction.isHorizontal():
-    for i in 0 ..< b.len:
-      if i < b.info.len and i < b.pos.len:
-        b.pos[i].xAdvance = sf.hAdvance(newGlyphId(b.info[i].glyphId))
+    let font = sf.font
+    let varied = sf.varCoords.len > 0
+    for i in 0 ..< min(b.len, min(b.info.len, b.pos.len)):
+      let gid = b.info[i].glyphId
+      var adv = font.hAdvance(gid)
+      if varied:
+        adv += font.hAdvanceDelta(gid, sf.varCoords)
+      b.pos[i].xAdvance = sf.scale.clampXAdvance(sf.scale.scaleX(adv))
   else:
     # TODO: vertical origin adjustment (needs vOrigin from extents/metrics).
     for i in 0 ..< b.len:
@@ -150,7 +163,7 @@ proc setFallbackSpaceAdvances(buf: var Buffer, sf: ShaperFont) =
   let em = int64(if horizontal: sf.scale.scaleX(upem) else: sf.scale.scaleY(upem))
   let sign = if horizontal: 1'i64 else: -1'i64
   let invisible = buf.invisibleGlyph()
-  for i in 0 ..< buf.len:
+  for i in 0 ..< min(buf.len, min(buf.info.len, buf.pos.len)):
     let kind = buf.info[i].unicodeSpaceFallbackType()
     if kind != SpaceNotSpace and not buf.info[i].ligated():
       var advance = int64(if horizontal: buf.pos[i].xAdvance else: buf.pos[i].yAdvance)
@@ -454,7 +467,7 @@ proc zeroMarkWidths(buf: var Buffer, adjust: bool, classes: Option[ClassDef]) =
       buf.pos[i].xAdvance = 0i32
       buf.pos[i].yAdvance = 0i32
 
-proc zeroMarkWidths*(buf: var Buffer, adjust: bool) =
+proc zeroMarkWidths*(buf: var Buffer, adjust: bool) {.inline.} =
   ## Zeroes advances of marks classified in the buffer, optionally shifting offsets.
   buf.zeroMarkWidths(adjust, none(ClassDef))
 
@@ -516,7 +529,7 @@ proc zeroWidthDefaultIgnorables*(buf: var Buffer) =
       else:
         buf.pos[i].yOffset = 0i32
 
-func clampPosition(value: int64): int32 =
+func clampPosition(value: int64): int32 {.inline.} =
   int32(clamp(value, int64(low(int32)), int64(high(int32))))
 
 func fallbackMarkX(mark: GlyphExtents, width: int64, placement: uint8,
@@ -619,7 +632,7 @@ proc fallbackPositionMarks(buf: var Buffer, sf: ShaperFont, adjust: bool) =
   if base >= 0 and count > base + 1:
     buf.positionFallbackCluster(sf, base, count, gap, adjust)
 
-proc fallbackPositionMarks*(buf: var Buffer, sf: ShaperFont) =
+proc fallbackPositionMarks*(buf: var Buffer, sf: ShaperFont) {.inline.} =
   ## Positions marks around a base glyph when no layout table positioned them.
   buf.fallbackPositionMarks(sf, buf.direction.isForward())
 
@@ -687,9 +700,15 @@ proc shapePlan*(font: ShaperFont, buf: var Buffer,
     result.positioningTags = some((pos.script, pos.lang, sub.script, sub.lang))
 
 proc shapePrepared(sf: ShaperFont, buf: var Buffer, plan: CompiledLayout) =
+  # Length and operation budgets scale with the input, so hostile
+  # lookups cannot grow the buffer or loop without bound.
+  buf.enter()
+  defer: buf.leave()
+  if not buf.checkSpans():
+    return
   let gsubOpt = plan.gsub
   let gposOpt = plan.gpos
-  let morxOpt = sf.cachedMorx()
+  template morxOpt: untyped = sf.cachedMorx()
   let sub = plan.tables[substitution]
   let pos = plan.tables[positioning]
   let scriptTag = plan.tags[substitution].script
@@ -779,9 +798,10 @@ proc shapePrepared(sf: ShaperFont, buf: var Buffer, plan: CompiledLayout) =
   buf.allocateGsubGposVars()
   synthesizeGlyphClasses(buf)
   if useMorx and morxOpt.isSome:
-    let featOpt = sf.cachedFeat()
-    let featList = if featOpt.isSome: featOpt.get else: @[]
-    let amap = compileAatMap(morxOpt.get.chains, featList, plan.features)
+    template featOpt: untyped = sf.cachedFeat()
+    let amap =
+      if featOpt.isSome: compileAatMap(morxOpt.get.chains, featOpt.get, plan.features)
+      else: compileAatMap(morxOpt.get.chains, @[], plan.features)
     buf.applyMorx(morxOpt.get, amap, uint32(sf.font.numGlyphs))
     buf.removeDeletedGlyphs()
   elif useArabic and haveArabicMasks:
@@ -848,12 +868,11 @@ proc shapePrepared(sf: ShaperFont, buf: var Buffer, plan: CompiledLayout) =
   var kernRan = false
   var hasCrossKern = false
   if kernRequested:
-    let kernOpt = sf.cachedKern()
-    if kernOpt.isSome and kernOpt.get.subtables.len > 0:
-      var hasGposKern = false
-      if gposOpt.isSome:
-        hasGposKern = not pos.lookupGroup(kernTag.toU32()).isEmpty
-      if not hasGposKern:
+    let hasGposKern = gposOpt.isSome and
+      not pos.lookupGroup(kernTag.toU32()).isEmpty
+    if not hasGposKern:
+      template kernOpt: untyped = sf.cachedKern()
+      if kernOpt.isSome and kernOpt.get.subtables.len > 0:
         for sub in kernOpt.get.subtables:
           if sub.crossStream:
             hasCrossKern = true
@@ -905,3 +924,6 @@ proc shape*(font: ShaperFont, buf: var Buffer,
   ## Plans and shapes in one call, reusing the most recent feature schedule.
   let tags = font.automaticTags(buf)
   font.shapePrepared(buf, font.preparedFor(tags, features))
+
+when uncheckedShaping:
+  {.pop.}

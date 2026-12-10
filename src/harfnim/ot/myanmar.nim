@@ -26,19 +26,19 @@ const
   MyanmarOtherTags*: array[4, string] = ["pres", "abvs", "blws", "psts"]
     ## Other features applied after clearing syllables.
 
-proc myanmarCategory*(g: GlyphInfo): uint8 =
+proc myanmarCategory*(g: GlyphInfo): uint8 {.inline.} =
   ## Syllabic category attached during setup (same var slot as Indic).
   g.otShaperCategory()
 
-proc setMyanmarCategory*(g: var GlyphInfo, v: uint8) =
+proc setMyanmarCategory*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the Myanmar category byte.
   g.setOtShaperCategory(v)
 
-proc myanmarPosition*(g: GlyphInfo): uint8 =
+proc myanmarPosition*(g: GlyphInfo): uint8 {.inline.} =
   ## Positional category attached during reordering.
   g.otShaperAuxiliary()
 
-proc setMyanmarPosition*(g: var GlyphInfo, v: uint8) =
+proc setMyanmarPosition*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the Myanmar position byte.
   g.setOtShaperAuxiliary(v)
 

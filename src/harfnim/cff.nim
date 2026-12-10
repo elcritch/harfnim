@@ -133,7 +133,7 @@ type
     mA, mB, mC, mD, mTx, mTy: float64
     # Font matrix.
 
-proc subrBias(count: int): int =
+proc subrBias(count: int): int {.inline.} =
   # Subroutine number bias by subr count.
   if count < 1240: 107
   elif count < 33900: 1131
@@ -984,7 +984,7 @@ proc takeMoveArgs(e: var Exec, need: int): seq[float64] =
   result = e.stack
   e.stack = @[]
 
-proc tx(e: Exec, x, y: float64): DrawPoint =
+proc tx(e: Exec, x, y: float64): DrawPoint {.inline.} =
   # Transforms a point through the font matrix.
   (roundHalfAway(e.res.mA * x + e.res.mC * y + e.res.mTx),
     roundHalfAway(e.res.mB * x + e.res.mD * y + e.res.mTy))

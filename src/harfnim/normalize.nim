@@ -1,7 +1,15 @@
 import std/options
 
+import ./buildmode
 import ./buffer
 import ./unicode
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 const MaxCombiningMarks* = 32
     ## Maximum combining marks per starter.
@@ -103,7 +111,7 @@ proc nextChar(buf: var Buffer, glyph: uint32) =
   cur[].setNormalizerGlyphIndex(glyph)
   buf.nextGlyph()
 
-proc skipChar(buf: var Buffer) =
+proc skipChar(buf: var Buffer) {.inline.} =
   # Skips one character.
   buf.skipGlyph()
 
@@ -261,7 +269,7 @@ proc compareCombiningClass(a, b: GlyphInfo): bool =
 proc normalize*(buf: var Buffer, mode: NormalizationMode, hasGposMark: bool,
     ctx: NormalizeContext) =
   ## Runs the shaping normalizer: decompose, reorder, compose.
-  if buf.isEmpty():
+  if buf.isEmpty() or not buf.checkSpans():
     return
   var resolved = mode
   if resolved == nmAuto:
@@ -374,3 +382,6 @@ proc normalize*(buf: var Buffer, mode: NormalizationMode, hasGposMark: bool,
       if p != nil and p[].modifiedCombiningClass() == 0u8:
         starter = buf.outLen - 1
     discard buf.sync()
+
+when uncheckedShaping:
+  {.pop.}

@@ -1,5 +1,6 @@
 import std/options
 
+import ../buildmode
 import ../buffer
 import ../feature
 import ../scale
@@ -9,6 +10,13 @@ import ./apply
 import ./featuremap
 
 export apply, featuremap
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 proc findScript*(gsub: GsubData, scriptTag: Tag): Option[int] =
   ## Finds the script record, falling back to DFLT.
@@ -54,10 +62,10 @@ proc gposLangSys*(gpos: GposData, scriptTag, langTag: Tag): Option[LangSys] =
     return none(LangSys)
   resolveLangSys(gpos.scripts[si.get].script, langTag)
 
-proc layoutFeatures*(gsub: GsubData, scriptTag, langTag: Tag): LayoutFeatures =
+proc layoutFeatures*(gsub: GsubData, scriptTag, langTag: Tag): LayoutFeatures {.inline.} =
   collectFeatures(gsub, gsubLangSys(gsub, scriptTag, langTag))
 
-proc layoutFeatures*(gpos: GposData, scriptTag, langTag: Tag): LayoutFeatures =
+proc layoutFeatures*(gpos: GposData, scriptTag, langTag: Tag): LayoutFeatures {.inline.} =
   collectFeatures(gpos, gposLangSys(gpos, scriptTag, langTag))
 
 proc gsubLookupsForLang*(gsub: GsubData, lang: LangSys,
@@ -127,17 +135,42 @@ proc gsubFeaturesFor*(gsub: GsubData, scriptTag, langTag: Tag): seq[
       result.add(gsub.features[int(fi)])
 
 proc applySubstLookups*(buf: var Buffer, gsub: GsubData, group: LookupGroup,
-    mask: uint32, perSyllable = false) =
+    mask: uint32, perSyllable: bool, glyphs: var GlyphDigest) =
   if buf.isEmpty() or mask == 0: return
   for indices in group.lookupLists:
     for id in indices:
-      buf.applySubstLookup(gsub, id, mask, perSyllable)
+      buf.applySubstLookup(gsub, id, mask, perSyllable, glyphs)
+
+proc applySubstLookups*(buf: var Buffer, gsub: GsubData, group: LookupGroup,
+    mask: uint32, perSyllable = false) =
+  if buf.isEmpty() or mask == 0: return
+  var glyphs = buf.glyphDigest()
+  buf.applySubstLookups(gsub, group, mask, perSyllable, glyphs)
+
+func isGlobal(step: FeatureStep): bool {.inline.} =
+  step.first == GlobalStart and step.past == GlobalEnd
+
+proc setGlobalMasks(buf: var Buffer, steps: openArray[FeatureStep]) =
+  # Steps own disjoint mask bits, and glyphs created by a lookup inherit
+  # their source glyph's mask, so global features can be tagged in one
+  # pass before any lookup runs.
+  var mask, value = 0u32
+  for step in steps:
+    if step.isGlobal:
+      mask = mask or step.mask
+      value = value or (step.value and step.mask)
+  buf.setMasks(value, mask, GlobalStart, GlobalEnd)
 
 proc applyGsubFeatures*(buf: var Buffer, gsub: GsubData,
     features: LayoutFeatures, steps: openArray[FeatureStep]) =
+  if steps.len == 0: return
+  var glyphs = buf.glyphDigest()
+  buf.setGlobalMasks(steps)
   for step in steps:
-    buf.setMasks(step.value, step.mask, step.first, step.past)
-    buf.applySubstLookups(gsub, features.lookupGroup(step), step.mask)
+    if not step.isGlobal:
+      buf.setMasks(step.value, step.mask, step.first, step.past)
+    buf.applySubstLookups(gsub, features.lookupGroup(step), step.mask, false,
+      glyphs)
 
 proc applyGsubFeatures*(buf: var Buffer, gsub: GsubData, scriptTag,
     langTag: Tag, features: openArray[Feature]) =
@@ -170,8 +203,10 @@ proc applyGposFeatures*(buf: var Buffer, gpos: GposData,
     store: VarStore, coords: seq[float32]) =
   if steps.len == 0: return
   let glyphs = buf.positionGlyphs()
+  buf.setGlobalMasks(steps)
   for step in steps:
-    buf.setMasks(step.value, step.mask, step.first, step.past)
+    if not step.isGlobal:
+      buf.setMasks(step.value, step.mask, step.first, step.past)
     for indices in features.lookupGroup(step).lookupLists:
       buf.applyPosLookups(gpos, indices, step.mask, scale, glyphs, store, coords)
 
@@ -185,3 +220,6 @@ proc applyGposFeatures*(buf: var Buffer, gpos: GposData, scriptTag,
     buf.clearPositions()
   buf.applyGposFeatures(gpos, resolved, resolved.featureSteps(features), scale,
     store, coords)
+
+when uncheckedShaping:
+  {.pop.}

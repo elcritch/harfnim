@@ -86,6 +86,12 @@ nim c -d:release --mm:arc --path:src --out:/tmp/bench-article \
   "-d:HarfBuzzLib=$(brew --prefix harfbuzz)/lib/libharfbuzz.dylib" tools/bench_article.nim
 ```
 
+`-d:release` builds the shaping code without runtime checks. Add
+`-d:harfnimChecked` to measure it with them, and `--panics:on` for
+applications that treat defects as fatal. See [Performance](performance.md) for what each
+mode turns off. `-d:danger` also drops the checks in the font parsers,
+so it is only a reference point.
+
 Use `--article:/path/to/article.txt` to shape a saved UTF-8 article. Put one
 paragraph on each line and leave blank lines between paragraphs if desired.
 The benchmark uses English language settings and the first face in the
@@ -105,7 +111,10 @@ glyph-by-glyph comparisons.
 
 ## Tests
 
-`clue test` runs all suites (18 suites, all green):
+`clue test` runs all suites (18 suites, all green). Release builds drop
+the checks and `assert`s in shaping code, so run the suites in debug as
+well as `-d:release` (and under AddressSanitizer when changing index
+logic):
 
 * `test_buffer`, `test_unicode`, `test_normalize`, `test_font`.
 * `test_ot_gsub`, `test_ot_gpos`, `test_ot_kern`, `test_ot_wide`.

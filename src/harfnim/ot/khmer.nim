@@ -65,14 +65,14 @@ proc newKhmerShapePlan*(resolved: LayoutFeatures): KhmerShapePlan =
       result.maskArray[i] = m
   result.nextBit = nextBit
 
-proc newKhmerShapePlan*(gsub: GsubData, scriptTag, langTag: Tag): KhmerShapePlan =
+proc newKhmerShapePlan*(gsub: GsubData, scriptTag, langTag: Tag): KhmerShapePlan {.inline.} =
   newKhmerShapePlan(gsub.layoutFeatures(scriptTag, langTag))
 
-proc khmerCategory*(g: GlyphInfo): uint8 =
+proc khmerCategory*(g: GlyphInfo): uint8 {.inline.} =
   ## Syllabic category attached during setup (same var slot as Indic).
   g.otShaperCategory()
 
-proc setKhmerCategory*(g: var GlyphInfo, v: uint8) =
+proc setKhmerCategory*(g: var GlyphInfo, v: uint8) {.inline.} =
   ## Writes the Khmer category byte.
   g.setOtShaperCategory(v)
 

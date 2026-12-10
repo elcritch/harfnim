@@ -347,3 +347,42 @@ test "multiple kern subtables accumulate":
   check pos[0].xAdv == 547i32
   check pos[1].xAdv == 547i32
   check pos[1].xOff == -53i32
+
+import harfnim/ot/kern
+
+proc linearKern(pairs: seq[tuple[left, right: uint16, value: int16]],
+    left, right: uint32): int32 =
+  for p in pairs:
+    if uint32(p.left) == left and uint32(p.right) == right:
+      return int32(p.value)
+  0i32
+
+test "kern pair lookup sorts hostile order and matches a linear scan":
+  # Unsorted lefts and rights, a gap in the lefts, and glyph 0; the second
+  # set spans more lefts than the per-glyph index covers.
+  for lefts in [@[900u16, 40, 41, 7, 0, 500], @[30000u16, 5, 20000]]:
+    var pairs: seq[tuple[left, right: uint16, value: int16]]
+    for l in lefts:
+      for r in [3u16, 1, 900, 2]:
+        pairs.add((l, r, int16(int(l mod 3000) * 10 + int(r))))
+    let k = parseKernTable(buildKernMs(pairs), 0)
+    check k.subtables.len == 1
+    let sub = k.subtables[0]
+    for i in 1 ..< sub.pairs.len:
+      check (sub.pairs[i - 1].left, sub.pairs[i - 1].right) <
+        (sub.pairs[i].left, sub.pairs[i].right)
+    var probes = @[0u32, 1, 6, 7, 8, 39, 40, 41, 42, 499, 500, 501, 899,
+      900, 901, 4, 5, 19999, 20000, 20001, 29999, 30000, 30001, 0xFFFF,
+      0x10000, high(uint32)]
+    for l in probes:
+      for r in [0u32, 1, 2, 3, 4, 899, 900, 901, 0x10000]:
+        check kernValueAt(sub, l, r) == linearKern(pairs, l, r)
+
+test "kern pair sort keeps duplicate keys in file order":
+  let pairs = @[(left: 9u16, right: 4u16, value: 1i16),
+    (left: 2u16, right: 4u16, value: 2i16),
+    (left: 9u16, right: 4u16, value: 3i16)]
+  let k = parseKernTable(buildKernMs(pairs), 0)
+  check k.subtables[0].pairs.len == 3
+  check k.subtables[0].pairs[1].value == 1i32
+  check k.subtables[0].pairs[2].value == 3i32

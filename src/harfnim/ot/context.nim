@@ -8,12 +8,20 @@
 
 import std/options
 
+import ../buildmode
 import ../buffer
 import ./coverage
 import ./gsub
 
 export coverage
 export gsub
+
+# Shaping hot path: optimized builds drop runtime checks here (see
+# buildmode.nim). Indexes stay guarded explicitly.
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 
 proc contextCheckProp*(g: GlyphInfo, props: uint32): bool =
   ## True when the glyph passes lookup flags and mark filtering.
@@ -32,19 +40,19 @@ proc contextCheckProp*(g: GlyphInfo, props: uint32): bool =
       (g.glyphProps() and LookupMarkAttachmentTypeMask)
   true
 
-proc isSkippable*(g: GlyphInfo, props: uint32): bool =
+proc isSkippable*(g: GlyphInfo, props: uint32): bool {.inline.} =
   ## True when the matcher may skip the glyph.
   not contextCheckProp(g, props)
 
-proc inputMatchesValue*(gid, expected: uint32): bool =
+proc inputMatchesValue*(gid, expected: uint32): bool {.inline.} =
   ## True on exact glyph id match.
   gid == expected
 
-proc classMatchesValue*(classDef: ClassDef, gid, expected: uint32): bool =
+proc classMatchesValue*(classDef: ClassDef, gid, expected: uint32): bool {.inline.} =
   ## True when the glyph class matches.
   classDef.classOf(gid) == expected
 
-proc coverageMatchesValue*(cov: Coverage, gid: uint32): bool =
+proc coverageMatchesValue*(cov: Coverage, gid: uint32): bool {.inline.} =
   ## True when the coverage contains the glyph.
   cov.covers(gid)
 
@@ -72,7 +80,7 @@ proc valueMatches*(kind: ValueKind, classDef: ClassDef, cov: Coverage,
 
 proc nextForwardPos*(buf: Buffer, props: uint32, start: int): int =
   ## First index >= start that is not skippable, or buf.len if none.
-  var j = start
+  var j = max(start, 0)
   while j < buf.len and j < buf.info.len:
     if not isSkippable(buf.info[j], props):
       break
@@ -113,7 +121,13 @@ proc matchInputSeq*(buf: Buffer, props, lookupMask: uint32,
   let want =
     if kind == vkCoverage: coverages.len
     else: seq.len
-  var positions = @[buf.idx]
+  if want >= MaxContextLength:
+    # HarfBuzz rejects contexts this long as well.
+    return none(tuple[positions: seq[int], matchEnd: int])
+  # Match into a stack array; failed attempts, the common case, then
+  # allocate nothing.
+  var found {.noinit.}: array[MaxContextLength, int]
+  found[0] = buf.idx
   var j = buf.idx + 1
   for si in 0 ..< want:
     j = nextForwardPos(buf, props, j)
@@ -135,9 +149,12 @@ proc matchInputSeq*(buf: Buffer, props, lookupMask: uint32,
         else: false
     if not ok:
       return none(tuple[positions: seq[int], matchEnd: int])
-    positions.add(j)
+    found[si + 1] = j
     inc j
-  some((positions, positions[^1] + 1))
+  var positions = newSeqUninit[int](want + 1)
+  for i in 0 .. want:
+    positions[i] = found[i]
+  some((positions, found[want] + 1))
 
 proc matchLookaheadSeq*(buf: Buffer, props: uint32, seq: openArray[uint32],
     kind: ValueKind, classDef: ClassDef, coverages: openArray[Coverage],
@@ -211,3 +228,6 @@ proc matchBacktrackSeq*(buf: var Buffer, props: uint32, seq: openArray[uint32],
       return false
     dec k
   true
+
+when uncheckedShaping:
+  {.pop.}

@@ -7,20 +7,23 @@
 ## drivers. Only 32-bit morx tables are supported; legacy 16-bit mort
 ## tables are skipped as unparseable, like fonts without morx.
 ##
-## Acceleration structures (glyph-set digests, safe-to-break tables,
-## class caches) are deliberately omitted: subtables always run, and
-## the safe-to-break conditions are evaluated with direct state-table
-## lookups, which is identical in outcome and fast enough for shaping.
+## Like HarfBuzz, a subtable is skipped when no glyph in the buffer can
+## reach its class table (a conservative glyph digest). Small search
+## lookups are flattened into direct tables at parse time. Safe-to-break
+## conditions are evaluated with direct state-table lookups.
 ## Language matching needs the `ltag` table and is not implemented;
 ## language-specific chain features never enable their flags.
 
 import std/options
 
+import ../buildmode
 import ../buffer
 import ../direction
+import ../ot/coverage
 import ../feature
 import ../ot/gsub
 import ../tag
+
 
 const
   DeletedGlyph* = 0xFFFFu32
@@ -45,10 +48,24 @@ type
       ## Format 2 (one value) and format 4 (value array) segments.
     singles*: seq[tuple[gid, val: uint16]]
       ## Format 6 single mappings.
+    denseFirst: uint32
+    dense: seq[uint16]
+    densePresent: seq[uint64]
+      # Flattened formats 2/4/6 for small glyph spans.
 
+when uncheckedShaping:
+  # Wrapping signed overflow, not C undefined behavior, in position math.
+  {.localPassC: "-fwrapv".}
+  {.push checks: off.}
 proc classValueAt(t: MorxClassTable, gid: uint32,
     numGlyphs: uint32): Option[uint16] =
   ## Looks up one glyph, none when the glyph is unmapped.
+  if t.dense.len > 0:
+    let k = gid - t.denseFirst
+    if k < uint32(t.dense.len) and
+        (t.densePresent[k shr 6] and (1'u64 shl (k and 63))) != 0:
+      return some(t.dense[k])
+    return none(uint16)
   case t.fmt
   of 0:
     if gid < uint32(t.values.len) and gid < numGlyphs:
@@ -98,6 +115,37 @@ proc classValueAt(t: MorxClassTable, gid: uint32,
   else:
     discard
   none(uint16)
+when uncheckedShaping:
+  {.pop.}
+
+const MaxDenseLookupSpan = 8192
+  ## Search-based lookups spanning at most this many glyphs are flattened.
+
+proc densify(t: var MorxClassTable) =
+  # Precomputes formats 2/4/6 into a direct table plus presence bits.
+  if t.fmt notin [2u16, 4u16, 6u16]:
+    return
+  var first = high(uint32)
+  var last = 0u32
+  for s in t.segs:
+    first = min(first, uint32(s.first))
+    last = max(last, uint32(s.last))
+  for s in t.singles:
+    first = min(first, uint32(s.gid))
+    last = max(last, uint32(s.gid))
+  if first > last or last - first >= MaxDenseLookupSpan:
+    return
+  let span = int(last - first) + 1
+  var dense = newSeq[uint16](span)
+  var present = newSeq[uint64]((span + 63) div 64)
+  for k in 0 ..< span:
+    let v = t.classValueAt(first + uint32(k), high(uint32))
+    if v.isSome:
+      dense[k] = v.get
+      present[k shr 6] = present[k shr 6] or (1'u64 shl (k and 63))
+  t.denseFirst = first
+  t.dense = move(dense)
+  t.densePresent = move(present)
 
 type
   MorxReader = object
@@ -227,6 +275,8 @@ proc parseLookup(r: var MorxReader, at, endAbs: int): tuple[ok: bool,
     result.ok = result.t.rawValues.len == total
   else:
     discard
+  if result.ok:
+    result.t.densify()
 
 type
   MorxEntry* = tuple[newState, flags, p0, p1: uint16]
@@ -244,6 +294,10 @@ type
     entrySize*: int
     pool*: seq[uint8]
       ## Entry pool bytes from the entry table to the subtable end.
+    classFirst: uint32
+    classDense: seq[uint16]
+      # Class per glyph from classFirst, out-of-bounds when unmapped;
+      # built from flattened lookups so glyphClass is one array read.
 
 proc parseStateTable(r: var MorxReader, at, payloadWords,
     endAbs: int): MorxStateTable =
@@ -272,6 +326,15 @@ proc parseStateTable(r: var MorxReader, at, payloadWords,
     return
   result.nClasses = nClasses
   result.classes = lk.t
+  if lk.t.dense.len > 0:
+    result.classFirst = lk.t.denseFirst
+    result.classDense = newSeq[uint16](lk.t.dense.len)
+    for k in 0 ..< lk.t.dense.len:
+      result.classDense[k] =
+        if (lk.t.densePresent[k shr 6] and (1'u64 shl (k and 63))) != 0:
+          lk.t.dense[k]
+        else:
+          ClassOutOfBounds
   result.nStates = nStates
   result.entrySize = entrySize
   result.pool = r.morxBytes(at + entryOff, endAbs - (at + entryOff))
@@ -285,6 +348,8 @@ proc parseStateTable(r: var MorxReader, at, payloadWords,
   result.rows = rows
   result.ok = true
 
+when uncheckedShaping:
+  {.push checks: off.}
 proc stateEntry*(t: MorxStateTable, state: uint16,
     cls: uint16): tuple[ok: bool, e: MorxEntry] =
   ## Fetches one entry through the state array index, failing on
@@ -305,17 +370,26 @@ proc stateEntry*(t: MorxStateTable, state: uint16,
   if t.entrySize >= 8:
     p1 = (uint16(b[e + 6]) shl 8) or uint16(b[e + 7])
   (true, (ns, fl, p0, p1))
+when uncheckedShaping:
+  {.pop.}
 
+when uncheckedShaping:
+  {.push checks: off.}
 proc glyphClass*(t: MorxStateTable, gid: uint32,
-    numGlyphs: uint32): uint16 =
+    numGlyphs: uint32): uint16 {.inline.} =
   ## Maps a glyph to its class. Glyph 0xFFFF is always the deleted
   ## class; unmapped glyphs are out of bounds.
   if gid == DeletedGlyph:
     return ClassDeletedGlyph
+  if t.classDense.len > 0:
+    let k = gid - t.classFirst
+    return if k < uint32(t.classDense.len): t.classDense[k] else: ClassOutOfBounds
   let v = t.classes.classValueAt(gid, numGlyphs)
   if v.isSome:
     return v.get
   ClassOutOfBounds
+when uncheckedShaping:
+  {.pop.}
 
 type
   MorxSubKind* = enum
@@ -345,6 +419,31 @@ type
     ## Noncontextual substitution lookup.
     insGlyphs*: seq[uint16]
     ## Insertion glyph list.
+    glyphs: GlyphDigest
+    ## Glyphs the class or noncontextual lookup can map.
+    hasGlyphs: bool
+    ## False for hand-built subtables, which always run.
+
+proc addGlyphs(d: var GlyphDigest, t: MorxClassTable) =
+  # Adds every glyph the lookup maps (a superset is fine).
+  case t.fmt
+  of 0:
+    if t.values.len > 0:
+      d.addGlyphRange(0u32, uint32(t.values.len - 1))
+  of 2, 4:
+    for seg in t.segs:
+      d.addGlyphRange(uint32(seg.first), uint32(seg.last))
+  of 6:
+    for single in t.singles:
+      d.addGlyph(uint32(single.gid))
+  of 8, 10:
+    if t.glyphCount > 0:
+      d.addGlyphRange(uint32(t.firstGlyph),
+        uint32(t.firstGlyph) + uint32(t.glyphCount) - 1)
+  else:
+    d.addGlyphRange(0u32, high(uint32))
+
+proc subtableGlyphs(sub: MorxSubtable): GlyphDigest
 
 proc subtableType(coverage: uint32): int =
   int(coverage and 0xFFu32)
@@ -503,7 +602,10 @@ proc parseMorxTable*(bytes: seq[uint8], off, len: int): MorxTable =
       if r.failed:
         return
       if sub.ok:
-        chain.subtables.add(sub.s)
+        var parsed = sub.s
+        parsed.glyphs = parsed.subtableGlyphs()
+        parsed.hasGlyphs = true
+        chain.subtables.add(move(parsed))
       q += slen
     if r.failed:
       return
@@ -668,6 +770,11 @@ type
     matchLen*: int
     matchPos*: array[MaxMorxMatches, int]
 
+# State-machine driver: every font-derived index below is checked
+# explicitly before use.
+when uncheckedShaping:
+  {.push checks: off.}
+
 proc morxActionable(kind: MorxSubKind, e: MorxEntry,
     sub: MorxSubtable): bool =
   ## True when the entry performs an action.
@@ -683,6 +790,76 @@ proc morxActionable(kind: MorxSubKind, e: MorxEntry,
   of skInsertion:
     (e.flags and (InsCurCount or InsMarkedCount)) != 0u16 and
       (e.p0 != 0xFFFFu16 or e.p1 != 0xFFFFu16)
+
+proc morxNoop(kind: MorxSubKind, e: MorxEntry): bool =
+  ## True when driveTransition leaves both buffer and drive state alone.
+  case kind
+  of skRearrangement:
+    (e.flags and (RearrMarkFirst or RearrMarkLast or RearrVerb)) == 0u16
+  of skContextual:
+    (e.flags and CtxSetMark) == 0u16 and e.p0 == 0xFFFFu16 and
+      e.p1 == 0xFFFFu16
+  of skLigature:
+    (e.flags and (LigSetComponent or LigPerformAction)) == 0u16
+  of skNoncontextual:
+    true
+  of skInsertion:
+    (e.flags and InsSetMark) == 0u16 and e.p0 == 0xFFFFu16 and
+      e.p1 == 0xFFFFu16
+
+proc morxInitiable(kind: MorxSubKind, e: MorxEntry): bool =
+  ## True when the entry records state a later action can use.
+  case kind
+  of skRearrangement: (e.flags and RearrMarkFirst) != 0u16
+  of skContextual: (e.flags and CtxSetMark) != 0u16
+  of skLigature: (e.flags and LigSetComponent) != 0u16
+  of skInsertion: (e.flags and InsSetMark) != 0u16
+  of skNoncontextual: false
+
+proc addGlyphsWithClass(d: var GlyphDigest, t: MorxClassTable,
+    classes: openArray[bool]) =
+  # Adds glyphs whose lookup value is a class flagged in `classes`.
+  template wanted(v: uint16): bool =
+    int(v) < classes.len and classes[int(v)]
+  case t.fmt
+  of 0, 8:
+    let base = if t.fmt == 0: 0u32 else: uint32(t.firstGlyph)
+    for k, v in t.values:
+      if wanted(v): d.addGlyph(base + uint32(k))
+  of 2, 4:
+    for seg in t.segs:
+      if seg.vals.len == 1:
+        if wanted(seg.vals[0]):
+          d.addGlyphRange(uint32(seg.first), uint32(seg.last))
+      else:
+        for k, v in seg.vals:
+          if wanted(v): d.addGlyph(uint32(seg.first) + uint32(k))
+  of 6:
+    for single in t.singles:
+      if wanted(single.val): d.addGlyph(uint32(single.gid))
+  else:
+    d.addGlyphs(t)
+
+proc subtableGlyphs(sub: MorxSubtable): GlyphDigest =
+  # Glyphs that can move a machine out of its start state or start an
+  # action there (HarfBuzz `collect_initial_glyphs`); other glyphs leave
+  # the subtable idle. Noncontextual subtables use their lookup.
+  if sub.kind == skNoncontextual:
+    result.addGlyphs(sub.ncLookup)
+    return
+  let m = sub.machine
+  if not m.ok or m.nClasses > 512:
+    result.addGlyphs(m.classes)
+    result.addGlyph(DeletedGlyph)
+    return
+  var classes = newSeq[bool](m.nClasses)
+  for c in 0 ..< m.nClasses:
+    let ent = m.stateEntry(0u16, uint16(c))
+    classes[c] = not ent.ok or ent.e.newState != 0u16 or
+      morxInitiable(sub.kind, ent.e) or morxActionable(sub.kind, ent.e, sub)
+  if int(ClassDeletedGlyph) < classes.len and classes[int(ClassDeletedGlyph)]:
+    result.addGlyph(DeletedGlyph)
+  result.addGlyphsWithClass(m.classes, classes)
 
 proc morxCanAdvance(kind: MorxSubKind, e: MorxEntry): bool =
   ## True when the transition advances past the current glyph.
@@ -981,6 +1158,27 @@ proc driveMachine(m: MorxStateTable, kind: MorxSubKind,
     if lastRange < 0 and state == 0u16 and nextState == 0u16 and
         startSafeEot and not actionable and advance:
       let oldClass = class
+      if morxNoop(kind, e):
+        # Same entry for the whole run of this class: skip it at once.
+        if b.idx >= b.len or not b.successful:
+          break
+        var j = b.idx + 1
+        let stop = min(b.len, b.info.len)
+        var bad = false
+        while j < stop:
+          let gid = b.info[j].glyphId
+          if gid > 0xFFFFu32:
+            bad = true
+            break
+          if m.glyphClass(gid, numGlyphs) != oldClass:
+            break
+          inc j
+        b.nextGlyphs(j - b.idx)
+        if bad:
+          return false
+        if b.idx >= b.len or not b.successful:
+          break
+        continue
       while true:
         if not driveTransition(kind, sub, e, d, b):
           return false
@@ -1053,6 +1251,8 @@ proc applyMorxSubtable*(sub: MorxSubtable, b: var Buffer,
     numGlyphs: uint32, subFlags: uint32,
     ranges: openArray[AatRange]): bool =
   ## Applies one subtable; false aborts it (the buffer is marked failed).
+  if not b.checkSpans():
+    return false
   case sub.kind
   of skRearrangement, skContextual, skLigature, skInsertion:
     if not sub.machine.ok:
@@ -1066,14 +1266,22 @@ proc applyMorx*(b: var Buffer, morx: MorxTable, map: AatMap,
     numGlyphs: uint32) =
   ## Applies all chains in order, reversing around subtables whose
   ## coverage demands it.
+  if not b.checkSpans():
+    return
   var reversed = false
+  var glyphs: GlyphDigest
+  for i in 0 ..< min(b.len, b.info.len):
+    glyphs.addGlyph(b.info[i].glyphId)
   for ci, chain in morx.chains:
     if ci >= map.chainFlags.len:
       continue
-    let chainFlags = map.chainFlags[ci]
+    template chainFlags: untyped = map.chainFlags[ci]
     for sub in chain.subtables:
       if chainFlags.len == 1 and
           (sub.subFeatureFlags and chainFlags[0].flags) == 0u32:
+        continue
+      if sub.hasGlyphs and not sub.glyphs.mayIntersect(glyphs):
+        # HarfBuzz skips subtables no buffer glyph can reach as well.
         continue
       let cov = sub.coverage
       let allDirs = (cov and 0x20000000u32) != 0u32
@@ -1092,6 +1300,9 @@ proc applyMorx*(b: var Buffer, morx: MorxTable, map: AatMap,
           chainFlags):
         b.indexFailed()
         return
+      glyphs = default(GlyphDigest)
+      for i in 0 ..< min(b.len, b.info.len):
+        glyphs.addGlyph(b.info[i].glyphId)
   if reversed:
     b.reverse()
 
@@ -1102,3 +1313,5 @@ proc removeDeletedGlyphs*(b: var Buffer) =
   b.deleteGlyphsInplace(proc(g: GlyphInfo): bool {.closure.} =
     g.glyphId == DeletedGlyph)
 
+when uncheckedShaping:
+  {.pop.}
