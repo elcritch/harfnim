@@ -729,13 +729,12 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
     if plan.scriptTag == tags.gsubScript and plan.langTag == tags.gsubLang:
       posScriptTag = tags.script
       posLangTag = tags.lang
-  var shaper = shaperForBuffer(buf, gsubOpt, plan.scriptTag)
+  let scriptShaper = shaperForBuffer(buf, gsubOpt, plan.scriptTag)
   # AAT morx replaces OpenType shaping, like harfrust's DUMBER shaper
   # downgrade: complex shapers stand down when morx applies.
   let useMorx = morxOpt.isSome and
     (buf.direction.isHorizontal() or gsubOpt.isNone)
-  if useMorx and shaper != skDefault:
-    shaper = skDefault
+  let shaper = (if useMorx: skDefault else: scriptShaper)
   let useArabic = shaper == skArabic
   var hasGposMark = false
   if gposOpt.isSome:
@@ -911,9 +910,11 @@ proc shapeWithPlan*(font: ShaperFont, buf: var Buffer, plan: ShapePlan) =
   # (adjust_mark_positioning_when_zeroing). The Thai, Indic, Khmer,
   # Myanmar, and USE shapers (like the other syllabic shapers) opt out
   # of fallback positioning.
-  let fallbackAllowed = not gposOpt.isSome and shaper != skThai and
-    shaper != skIndic and shaper != skKhmer and shaper != skMyanmar and
-    shaper != skUse and (not kernRan or not hasCrossKern)
+  # AAT substitutes in place of the script shaper but leaves this
+  # positioning policy intact.
+  let fallbackAllowed = gposOpt.isNone and
+    scriptShaper notin {skThai, skIndic, skKhmer, skMyanmar, skUse} and
+    (not kernRan or not hasCrossKern)
   # Attachment offsets use the final advances, including zero-width marks.
   if not useMorx:
     let adjust = gposOpt.isNone and (not kernRan or not hasCrossKern) and

@@ -1,3 +1,4 @@
+import std/options
 ## Apple Advanced Typography morph chains (morx) substitution.
 ##
 ## Synthetic fonts only; no binary fixtures. Covers table parsing,
@@ -24,29 +25,35 @@ proc pad4(s: var seq[uint8]) =
   while s.len mod 4 != 0:
     s.add(0u8)
 
-proc buildCmap(): seq[uint8] =
-  result = @[]
-  result.putU16(0u16)
-  result.putU16(1u16)
-  result.putU16(3u16)
-  result.putU16(1u16)
-  result.putU32(12u32)
-  result.putU16(4u16)
-  result.putU16(32u16)
-  result.putU16(0u16)
-  result.putU16(4u16)
-  result.putU16(4u16)
-  result.putU16(1u16)
-  result.putU16(0u16)
-  result.putU16(0x43u16)
-  result.putU16(0xFFFFu16)
-  result.putU16(0u16)
-  result.putU16(0x41u16)
-  result.putU16(0xFFFFu16)
-  result.putI16(-64i16)
-  result.putI16(1i16)
-  result.putU16(0u16)
-  result.putU16(0u16)
+proc buildCmap(mark: uint16 = 0): seq[uint8] =
+  let segmentCount = (if mark == 0: 2u16 else: 3u16)
+  result.putU16(0)
+  result.putU16(1)
+  result.putU16(3)
+  result.putU16(1)
+  result.putU32(12)
+  result.putU16(4)
+  result.putU16(16 + segmentCount * 8)
+  result.putU16(0)
+  result.putU16(segmentCount * 2)
+  result.putU16(4)
+  result.putU16(1)
+  result.putU16(segmentCount * 2 - 4)
+  result.putU16(0x43)
+  if mark > 0:
+    result.putU16(mark)
+  result.putU16(0xFFFF)
+  result.putU16(0)
+  result.putU16(0x41)
+  if mark > 0:
+    result.putU16(mark)
+  result.putU16(0xFFFF)
+  result.putI16(-64)
+  if mark > 0:
+    result.putI16(4 - int16(mark))
+  result.putI16(1)
+  for _ in 0 ..< int(segmentCount):
+    result.putU16(0)
 
 proc buildHhea(): seq[uint8] =
   result = @[]
@@ -55,10 +62,7 @@ proc buildHhea(): seq[uint8] =
   result.putI16(-200i16)
   result.putI16(0i16)
   result.putU16(500u16)
-  for _ in 0 ..< 4:
-    result.putI16(0i16)
-  result.putU16(600u16)
-  for _ in 0 ..< 8:
+  for _ in 0 ..< 11:
     result.putI16(0i16)
   result.putU16(1u16)
 
@@ -162,7 +166,7 @@ proc buildMorx(): seq[uint8] =
   result.add(nc)
   result.add(lig)
 
-proc morxFont(): seq[uint8] =
+proc morxFont(mark: uint16 = 0): seq[uint8] =
   var head = newSeq[uint8]()
   head.putU32(0x00010000u32)
   head.putU32(0u32)
@@ -188,7 +192,7 @@ proc morxFont(): seq[uint8] =
   var loca = @[0u8, 0u8, 0u8, 0u8]
   let tables = @[
     ("head", head), ("hhea", buildHhea()), ("maxp", maxp),
-    ("hmtx", hmtx), ("cmap", buildCmap()), ("loca", loca),
+    ("hmtx", hmtx), ("cmap", buildCmap(mark)), ("loca", loca),
     ("morx", buildMorx()), ("feat", buildFeat()),
   ]
   result = @[]
@@ -444,3 +448,15 @@ test "morx routes deleted glyphs through class 2":
   check c.info[1].glyphId == 11u32
   check c.info[2].glyphId == 12u32
 
+
+test "AAT substitution preserves the script's fallback positioning policy":
+  for (script, mark, text, expectedAdvance) in [
+      (Thai, 0x0E48u16, "A่", 500i32), (Latin, 0x0301u16, "Á", 0i32)]:
+    let font = newShaperFont(parseFont(morxFont(mark)))
+    var buf = newBuffer()
+    buf.pushStr(text)
+    buf.script = some(script)
+    font.shape(buf)
+    check buf.len == 2
+    check buf.info[1].glyphId == 4u32
+    check buf.pos[1].xAdvance == expectedAdvance
