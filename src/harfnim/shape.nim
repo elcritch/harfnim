@@ -502,6 +502,13 @@ proc recategorizeMarks*(buf: var Buffer) =
   for i in 0 ..< min(buf.len, buf.info.len):
     if buf.info[i].generalCategory() == GcNonSpacingMark:
       let placement = case buf.info[i].modifiedCombiningClass()
+        of classes[10], classes[11], classes[12], classes[13], classes[14],
+            classes[15], classes[16], classes[17], classes[18], classes[20],
+            classes[22]: CcBelow
+        of classes[23]: CcAttachedAbove
+        of classes[24]: CcAboveRight
+        of classes[19], classes[25]: CcAboveLeft
+        of classes[26]: CcAbove
         of classes[29], classes[32]: CcBelow # Arabic kasratan and kasra.
         of classes[27], classes[28], classes[30], classes[31], classes[33],
             classes[34], classes[35], classes[36]: CcAbove
