@@ -266,12 +266,51 @@ test "cmap format 4":
   check f.mapUnicode(0x44u32) == none(GlyphId)
   check f.mapUnicode(0x1F600u32) == none(GlyphId)
 
+test "cmap format 4 range offsets stay within the subtable":
+  var map4 = buildCmapFormat4()
+  map4[29] = 4u8 # First idRangeOffset points to the glyph ID at byte 32.
+  map4.putU16(66u16)
+  map4[3] = 34u8
+  let valid = parseFont(buildFont(buildCmap(@[(3u16, 1u16, map4)])))
+  check valid.mapUnicode(0x41u32) == some(newGlyphId(2))
+  map4[3] = 32u8
+  let short = parseFont(buildFont(buildCmap(@[(3u16, 1u16, map4)])))
+  check short.mapUnicode(0x41u32).isNone
+
 test "cmap format 12":
   let cmap = buildCmap(@[(3u16, 10u16, buildCmapFormat12())])
   let f = parseFont(buildFont(cmap))
   check f.mapUnicode(0x1F600u32) == some(newGlyphId(5))
   check f.mapUnicode(0x1F601u32) == none(GlyphId)
   check f.mapUnicode(0x41u32) == none(GlyphId)
+
+test "cmap trimmed arrays use their declared bounds":
+  var map6, map10: seq[uint8]
+  for field in [6'u16, 12, 0, 0x41, 1, 2]:
+    map6.putU16(field)
+  for field in [0x000A0000'u32, 22, 0, 0x1F600, 1]:
+    map10.putU32(field)
+  map10.putU16(2u16)
+  let bmp = parseFont(buildFont(buildCmap(@[(3u16, 1u16, map6)])))
+  let full = parseFont(buildFont(buildCmap(@[(3u16, 10u16, map10)])))
+  check bmp.mapUnicode(0x41u32) == some(newGlyphId(2))
+  check bmp.mapUnicode(0x42u32).isNone
+  check full.mapUnicode(0x1F600u32) == some(newGlyphId(2))
+  check full.mapUnicode(0x1F601u32).isNone
+  map10.setLen(map10.len - 2)
+  let truncated = parseFont(buildFont(buildCmap(@[(3u16, 10u16, map10)])))
+  check truncated.mapUnicode(0x1F600u32).isNone
+
+test "cmap cache respects the selected offset and live buffer span":
+  let cmap = buildCmap(@[(3u16, 1u16, buildCmapFormat4())])
+  let f = parseFont(buildFont(cmap))
+  let off = f.cmapOffset
+  check f.mapUnicode(0x41u32) == some(newGlyphId(1))
+  f.cmapOffset = -1
+  check f.mapUnicode(0x41u32).isNone
+  f.cmapOffset = off
+  f.bytes.setLen(off + 8)
+  check f.mapUnicode(0x41u32).isNone
 
 test "cmap prefers full unicode subtable":
   var f12 = buildCmapFormat12()
@@ -290,6 +329,10 @@ test "hmtx advances":
   check f.hAdvance(2u32) == 600i32
   check f.hSideBearing(1u32) == 10i32
   check f.hSideBearing(2u32) == 20i32
+  check f.hAdvance(high(uint32)) == 600i32
+  check f.hSideBearing(high(uint32)) == 0i32
+  f.numHMetrics = 1u16
+  check f.hAdvance(2u32) == 500i32
 
 test "ttc face selection":
   let f1 = buildFont(buildCmap(@[(3u16, 1u16, buildCmapFormat4())]))

@@ -105,11 +105,13 @@ proc classValueAt(t: MorxClassTable, gid: uint32,
         return some(t.values[k])
   of 10:
     if gid >= uint32(t.firstGlyph) and
-        gid - uint32(t.firstGlyph) < uint32(t.glyphCount):
-      let k = int(gid - uint32(t.firstGlyph)) * int(t.valueSize)
-      if t.valueSize > 0 and k + int(t.valueSize) <= t.rawValues.len:
+        gid - uint32(t.firstGlyph) < uint32(t.glyphCount) and
+        t.valueSize in [1u16, 2u16]:
+      let size = int(t.valueSize)
+      let k = int(gid - uint32(t.firstGlyph)) * size
+      if k + size <= t.rawValues.len:
         var v = 0u16
-        for i in 0 ..< int(t.valueSize):
+        for i in 0 ..< size:
           v = (v shl 8) or uint16(t.rawValues[k + i])
         return some(v)
   else:
@@ -161,7 +163,7 @@ type
 
 proc morxBytes(r: MorxReader, at, n: int): seq[uint8] =
   # Slices n bytes, failing closed on overrun.
-  if at < 0 or n < 0 or at + n > r.len or r.base + at + n > r.bytes.len:
+  if at < 0 or n < 0 or at > r.len or n > r.len - at:
     return @[]
   r.bytes[r.base + at ..< r.base + at + n]
 
@@ -188,7 +190,7 @@ proc parseLookup(r: var MorxReader, at, endAbs: int): tuple[ok: bool,
   ## subtable end. Formats 2/4/6 carry the standard 10-byte binary
   ## search header; entries start at offset 12.
   result.ok = false
-  if at + 2 > endAbs:
+  if at < 0 or endAbs - at < 2:
     return
   let fmt = r.morxU16(at)
   if r.failed:
@@ -197,20 +199,20 @@ proc parseLookup(r: var MorxReader, at, endAbs: int): tuple[ok: bool,
   of 0:
     result.t = MorxClassTable(fmt: 0)
     var p = at + 2
-    while p + 2 <= endAbs:
+    while endAbs - p >= 2:
       result.t.values.add(r.morxU16(p))
       p += 2
     result.ok = not r.failed
   of 2, 4:
+    if endAbs - at < 12:
+      return
     let unitSize = int(r.morxU16(at + 2))
     let n = int(r.morxU16(at + 4))
-    if r.failed or n < 0 or unitSize != 6:
+    if r.failed or unitSize != 6 or n > (endAbs - at - 12) div 6:
       return
     result.t = MorxClassTable(fmt: fmt)
     for i in 0 ..< n:
       let e = at + 12 + i * 6
-      if e + 6 > endAbs:
-        return
       let first = r.morxU16(e + 2)
       let last = r.morxU16(e)
       if r.failed or first > last:
@@ -222,25 +224,26 @@ proc parseLookup(r: var MorxReader, at, endAbs: int): tuple[ok: bool,
         result.t.segs.add((first, last, @[v]))
       else:
         let voff = int(r.morxU16(e + 4))
-        if r.failed or voff < 0 or at + voff > endAbs:
+        let count = int(last) - int(first) + 1
+        if r.failed or voff > endAbs - at or count > (endAbs - at - voff) div 2:
           return
         var vals: seq[uint16] = @[]
-        for k in 0 .. int(last) - int(first):
+        for k in 0 ..< count:
           vals.add(r.morxU16(at + voff + k * 2))
           if r.failed:
             return
         result.t.segs.add((first, last, vals))
     result.ok = true
   of 6:
+    if endAbs - at < 12:
+      return
     let unitSize = int(r.morxU16(at + 2))
     let n = int(r.morxU16(at + 4))
-    if r.failed or n < 0 or unitSize != 4:
+    if r.failed or unitSize != 4 or n > (endAbs - at - 12) div 4:
       return
     result.t = MorxClassTable(fmt: 6)
     for i in 0 ..< n:
       let e = at + 12 + i * 4
-      if e + 4 > endAbs:
-        return
       let gid = r.morxU16(e)
       let v = r.morxU16(e + 2)
       if r.failed:
@@ -248,12 +251,14 @@ proc parseLookup(r: var MorxReader, at, endAbs: int): tuple[ok: bool,
       result.t.singles.add((gid, v))
     result.ok = true
   of 8:
+    if endAbs - at < 6:
+      return
     result.t = MorxClassTable(fmt: 8)
     result.t.firstGlyph = r.morxU16(at + 2)
     result.t.glyphCount = r.morxU16(at + 4)
     if r.failed or result.t.glyphCount == 0:
       return
-    if at + 6 + int(result.t.glyphCount) * 2 > endAbs:
+    if int(result.t.glyphCount) > (endAbs - at - 6) div 2:
       return
     for k in 0 ..< int(result.t.glyphCount):
       result.t.values.add(r.morxU16(at + 6 + k * 2))
@@ -261,6 +266,8 @@ proc parseLookup(r: var MorxReader, at, endAbs: int): tuple[ok: bool,
         return
     result.ok = true
   of 10:
+    if endAbs - at < 8:
+      return
     result.t = MorxClassTable(fmt: 10)
     result.t.firstGlyph = r.morxU16(at + 2)
     result.t.glyphCount = r.morxU16(at + 4)
@@ -269,7 +276,7 @@ proc parseLookup(r: var MorxReader, at, endAbs: int): tuple[ok: bool,
         result.t.valueSize > 2:
       return
     let total = int(result.t.glyphCount) * int(result.t.valueSize)
-    if at + 8 + total > endAbs:
+    if total > endAbs - at - 8:
       return
     result.t.rawValues = r.morxBytes(at + 8, total)
     result.ok = result.t.rawValues.len == total
@@ -305,17 +312,22 @@ proc parseStateTable(r: var MorxReader, at, payloadWords,
   ## indexes (rows of nClasses); the entry pool follows at entryOff.
   ## All reads stay inside the subtable end.
   result.ok = false
-  let nClasses = int(r.morxU32(at))
-  let classOff = int(r.morxU32(at + 4))
-  let stateOff = int(r.morxU32(at + 8))
-  let entryOff = int(r.morxU32(at + 12))
-  if r.failed:
+  let length = endAbs - at
+  if length < 16:
     return
+  let classCount = r.morxU32(at)
+  let classOffset = r.morxU32(at + 4)
+  let stateOffset = r.morxU32(at + 8)
+  let entryOffset = r.morxU32(at + 12)
+  if r.failed or classCount == 0 or classCount > uint32(high(uint16)) or
+      uint64(classOffset) > uint64(length) or uint64(entryOffset) > uint64(length) or
+      stateOffset < 16 or stateOffset >= entryOffset:
+    return
+  let nClasses = int(classCount)
+  let classOff = int(classOffset)
+  let stateOff = int(stateOffset)
+  let entryOff = int(entryOffset)
   let entrySize = 4 + payloadWords * 2
-  if nClasses <= 0 or nClasses > 0xFFFF:
-    return
-  if stateOff < 16 or entryOff <= stateOff or at + entryOff > endAbs:
-    return
   if (entryOff - stateOff) mod (nClasses * 2) != 0:
     return
   let nStates = (entryOff - stateOff) div (nClasses * 2)
@@ -354,12 +366,15 @@ proc stateEntry*(t: MorxStateTable, state: uint16,
     cls: uint16): tuple[ok: bool, e: MorxEntry] =
   ## Fetches one entry through the state array index, failing on
   ## out-of-range rows, columns, or pool offsets.
-  if not t.ok or int(state) >= t.nStates or int(cls) >= t.nClasses:
-    return (false, (0u16, 0u16, 0u16, 0u16))
-  let idx = int(t.rows[int(state) * t.nClasses + int(cls)])
-  let e = idx * t.entrySize
-  if e + t.entrySize > t.pool.len:
-    return (false, (0u16, 0u16, 0u16, 0u16))
+  if not t.ok or int(state) >= t.nStates or int(cls) >= t.nClasses or
+      t.nClasses > int(high(uint16)) or t.entrySize notin [4, 6, 8]:
+    return
+  let row = uint32(state) * uint32(t.nClasses) + uint32(cls)
+  if uint64(row) >= uint64(t.rows.len):
+    return
+  let e = int(t.rows[int(row)]) * t.entrySize
+  if e > t.pool.len - t.entrySize:
+    return
   let b = t.pool
   let ns = (uint16(b[e]) shl 8) or uint16(b[e + 1])
   let fl = (uint16(b[e + 2]) shl 8) or uint16(b[e + 3])
@@ -443,7 +458,7 @@ proc addGlyphs(d: var GlyphDigest, t: MorxClassTable) =
   else:
     d.addGlyphRange(0u32, high(uint32))
 
-proc subtableGlyphs(sub: MorxSubtable): GlyphDigest
+proc prepareSubtableGlyphs(sub: var MorxSubtable)
 
 proc subtableType(coverage: uint32): int =
   int(coverage and 0xFFu32)
@@ -459,38 +474,42 @@ proc parseSubtable(r: var MorxReader, at,
   let typ = subtableType(coverage)
   if r.failed:
     return
+  let stx = at + 12
+  let endAbs = at + subLen
+  let bodyLen = subLen - 12
   case typ
   of 0:
-    let m = r.parseStateTable(at + 12, 0, at + subLen)
+    let m = r.parseStateTable(stx, 0, endAbs)
     if not m.ok:
       return
     result.s = MorxSubtable(coverage: coverage, subFeatureFlags: sff,
       kind: skRearrangement, machine: m)
   of 1:
-    let m = r.parseStateTable(at + 12, 2, at + subLen)
+    if bodyLen < 20:
+      return
+    let m = r.parseStateTable(stx, 2, endAbs)
     if not m.ok:
       return
     # Substitution table offset is state-table-relative. The table is
     # a bare array of u32 lookup offsets running to the subtable end
     # (no count); indexes resolve against it, failing closed when the
     # offset leaves the table.
-    let stx = at + 12
-    let subsOff = int(r.morxU32(stx + 16))
-    if r.failed or subsOff < 0 or stx + subsOff > at + subLen:
+    let subsOff = r.morxU32(stx + 16)
+    if r.failed or uint64(subsOff) > uint64(bodyLen):
       return
-    let so = stx + subsOff
+    let so = stx + int(subsOff)
     result.s = MorxSubtable(coverage: coverage, subFeatureFlags: sff,
       kind: skContextual, machine: m, subsBase: so,
-      subsEnd: at + subLen)
+      subsEnd: endAbs)
     var p = so
-    while p + 4 <= at + subLen:
-      let lo = int(r.morxU32(p))
+    while endAbs - p >= 4:
+      let lo = r.morxU32(p)
       if r.failed:
         return
-      if lo < 0 or so + lo + 2 > at + subLen:
+      if uint64(lo) > uint64(endAbs - so - 2):
         result.s.subs.add(none(MorxClassTable))
       else:
-        let lk = r.parseLookup(so + lo, at + subLen)
+        let lk = r.parseLookup(so + int(lo), endAbs)
         if lk.ok:
           result.s.subs.add(some(lk.t))
         else:
@@ -498,51 +517,56 @@ proc parseSubtable(r: var MorxReader, at,
       p += 4
     result.ok = true
   of 2:
-    let m = r.parseStateTable(at + 12, 1, at + subLen)
+    if bodyLen < 28:
+      return
+    let m = r.parseStateTable(stx, 1, endAbs)
     if not m.ok:
       return
     # Ligature table offsets are state-table-relative.
-    let stx = at + 12
-    let laOff = int(r.morxU32(stx + 16))
-    let coOff = int(r.morxU32(stx + 20))
-    let liOff = int(r.morxU32(stx + 24))
-    if r.failed or laOff < 28 or coOff <= laOff or liOff <= coOff or
-        stx + liOff > at + subLen:
+    let actionOff = r.morxU32(stx + 16)
+    let componentOff = r.morxU32(stx + 20)
+    let ligatureOff = r.morxU32(stx + 24)
+    if r.failed or actionOff < 28 or componentOff <= actionOff or
+        ligatureOff <= componentOff or uint64(ligatureOff) > uint64(bodyLen):
       return
     result.s = MorxSubtable(coverage: coverage, subFeatureFlags: sff,
       kind: skLigature, machine: m)
-    var p = stx + laOff
-    while p + 4 <= stx + coOff:
+    var p = stx + int(actionOff)
+    let componentStart = stx + int(componentOff)
+    let ligatureStart = stx + int(ligatureOff)
+    while componentStart - p >= 4:
       result.s.ligActions.add(r.morxU32(p))
       p += 4
-    var q = stx + coOff
-    while q + 2 <= stx + liOff:
+    var q = componentStart
+    while ligatureStart - q >= 2:
       result.s.ligComponents.add(r.morxU16(q))
       q += 2
-    var k = stx + liOff
-    while k + 2 <= at + subLen:
+    var k = ligatureStart
+    while endAbs - k >= 2:
       result.s.ligLigatures.add(r.morxU16(k))
       k += 2
     if r.failed:
       return
   of 4:
-    let lk = r.parseLookup(at + 12, at + subLen)
+    let lk = r.parseLookup(stx, endAbs)
     if not lk.ok:
       return
     result.s = MorxSubtable(coverage: coverage, subFeatureFlags: sff,
       kind: skNoncontextual, ncLookup: lk.t)
   of 5:
-    let m = r.parseStateTable(at + 12, 2, at + subLen)
+    if bodyLen < 20:
+      return
+    let m = r.parseStateTable(stx, 2, endAbs)
     if not m.ok:
       return
     # Insertion action offset is state-table-relative.
-    let insOff = int(r.morxU32(at + 12 + 16))
-    if r.failed or insOff < 20 or at + 12 + insOff > at + subLen:
+    let insOff = r.morxU32(stx + 16)
+    if r.failed or insOff < 20 or uint64(insOff) > uint64(bodyLen):
       return
     result.s = MorxSubtable(coverage: coverage, subFeatureFlags: sff,
       kind: skInsertion, machine: m)
-    var p = at + 12 + insOff
-    while p + 2 <= at + subLen:
+    var p = stx + int(insOff)
+    while endAbs - p >= 2:
       result.s.insGlyphs.add(r.morxU16(p))
       p += 2
     if r.failed:
@@ -565,52 +589,53 @@ type
 
 proc parseMorxTable*(bytes: seq[uint8], off, len: int): MorxTable =
   ## Parses a morx table; unparseable tables yield ok == false.
-  result.ok = false
+  if off < 0 or off > bytes.len or len < 8 or len > bytes.len - off:
+    return
   var r = MorxReader(bytes: bytes, base: off, len: len)
   let version = r.morxU16(0)
-  let nChains = int(r.morxU32(4))
-  if r.failed or version == 0 or nChains < 0:
+  let chainCount = r.morxU32(4)
+  if r.failed or version == 0 or uint64(chainCount) > uint64((len - 8) div 16):
     return
   var p = 8
-  for _ in 0 ..< nChains:
-    if p + 16 > len:
+  for _ in 0 ..< int(chainCount):
+    if len - p < 16:
       return
     let defaultFlags = r.morxU32(p)
-    let chainLen = int(r.morxU32(p + 4))
-    let nFeat = int(r.morxU32(p + 8))
-    let nSub = int(r.morxU32(p + 12))
-    if r.failed or chainLen < 16 or p + chainLen > len or nFeat < 0 or
-        nSub < 0:
+    let chainLength = r.morxU32(p + 4)
+    let featureCount = r.morxU32(p + 8)
+    let subtableCount = r.morxU32(p + 12)
+    if r.failed or chainLength < 16 or uint64(chainLength) > uint64(len - p):
       return
+    let maxRecords = (int(chainLength) - 16) div 12
+    if uint64(featureCount) + uint64(subtableCount) > uint64(maxRecords):
+      return
+    let chainEnd = p + int(chainLength)
     var chain = MorxChain(defaultFlags: defaultFlags)
     var q = p + 16
-    for _ in 0 ..< nFeat:
-      if q + 12 > p + chainLen:
-        return
+    for _ in 0 ..< int(featureCount):
       chain.features.add((r.morxU16(q), r.morxU16(q + 2), r.morxU32(q + 4),
         r.morxU32(q + 8)))
       q += 12
       if r.failed:
         return
-    for _ in 0 ..< nSub:
-      if q + 12 > p + chainLen:
+    for _ in 0 ..< int(subtableCount):
+      if chainEnd - q < 12:
         return
-      let slen = int(r.morxU32(q))
-      if r.failed or slen < 12 or q + slen > p + chainLen:
+      let subtableLength = r.morxU32(q)
+      if r.failed or subtableLength < 12 or uint64(subtableLength) > uint64(chainEnd - q):
         return
-      let sub = r.parseSubtable(q, slen)
+      let sub = r.parseSubtable(q, int(subtableLength))
       if r.failed:
         return
       if sub.ok:
         var parsed = sub.s
-        parsed.glyphs = parsed.subtableGlyphs()
-        parsed.hasGlyphs = true
+        parsed.prepareSubtableGlyphs()
         chain.subtables.add(move(parsed))
-      q += slen
+      q += int(subtableLength)
     if r.failed:
       return
     result.chains.add(chain)
-    p += chainLen
+    p = chainEnd
   result.ok = true
 
 type
@@ -619,12 +644,12 @@ type
 proc parseFeat*(bytes: seq[uint8], off, len: int): seq[FeatEntry] =
   ## Parses a feat table into feature type entries.
   result = @[]
-  if off < 0 or len < 12 or off + len > bytes.len:
+  if off < 0 or off > bytes.len or len < 12 or len > bytes.len - off:
     return
   var r = MorxReader(bytes: bytes, base: off, len: len)
   discard r.morxU32(0)
   let nFeat = int(r.morxU16(4))
-  if r.failed or nFeat < 0:
+  if r.failed or nFeat > (len - 12) div 12:
     return
   for i in 0 ..< nFeat:
     let e = 12 + i * 12
@@ -807,15 +832,6 @@ proc morxNoop(kind: MorxSubKind, e: MorxEntry): bool =
     (e.flags and InsSetMark) == 0u16 and e.p0 == 0xFFFFu16 and
       e.p1 == 0xFFFFu16
 
-proc morxInitiable(kind: MorxSubKind, e: MorxEntry): bool =
-  ## True when the entry records state a later action can use.
-  case kind
-  of skRearrangement: (e.flags and RearrMarkFirst) != 0u16
-  of skContextual: (e.flags and CtxSetMark) != 0u16
-  of skLigature: (e.flags and LigSetComponent) != 0u16
-  of skInsertion: (e.flags and InsSetMark) != 0u16
-  of skNoncontextual: false
-
 proc addGlyphsWithClass(d: var GlyphDigest, t: MorxClassTable,
     classes: openArray[bool]) =
   # Adds glyphs whose lookup value is a class flagged in `classes`.
@@ -840,27 +856,6 @@ proc addGlyphsWithClass(d: var GlyphDigest, t: MorxClassTable,
   else:
     d.addGlyphs(t)
 
-proc subtableGlyphs(sub: MorxSubtable): GlyphDigest =
-  # Glyphs that can move a machine out of its start state or start an
-  # action there (HarfBuzz `collect_initial_glyphs`); other glyphs leave
-  # the subtable idle. Noncontextual subtables use their lookup.
-  if sub.kind == skNoncontextual:
-    result.addGlyphs(sub.ncLookup)
-    return
-  let m = sub.machine
-  if not m.ok or m.nClasses > 512:
-    result.addGlyphs(m.classes)
-    result.addGlyph(DeletedGlyph)
-    return
-  var classes = newSeq[bool](m.nClasses)
-  for c in 0 ..< m.nClasses:
-    let ent = m.stateEntry(0u16, uint16(c))
-    classes[c] = not ent.ok or ent.e.newState != 0u16 or
-      morxInitiable(sub.kind, ent.e) or morxActionable(sub.kind, ent.e, sub)
-  if int(ClassDeletedGlyph) < classes.len and classes[int(ClassDeletedGlyph)]:
-    result.addGlyph(DeletedGlyph)
-  result.addGlyphsWithClass(m.classes, classes)
-
 proc morxCanAdvance(kind: MorxSubKind, e: MorxEntry): bool =
   ## True when the transition advances past the current glyph.
   case kind
@@ -874,6 +869,28 @@ proc morxCanAdvance(kind: MorxSubKind, e: MorxEntry): bool =
     true
   of skInsertion:
     (e.flags and InsDontAdvance) == 0u16
+
+proc prepareSubtableGlyphs(sub: var MorxSubtable) =
+  # Summarize glyphs that can do work in the start state. End-of-text
+  # actions and transitions for unmapped glyphs cannot use this filter.
+  if sub.kind == skNoncontextual:
+    sub.glyphs.addGlyphs(sub.ncLookup)
+    sub.hasGlyphs = true
+    return
+  let m {.cursor.} = sub.machine
+  if not m.ok or m.nClasses <= int(ClassOutOfBounds) or m.nClasses > 512:
+    return
+  var classes = newSeq[bool](m.nClasses)
+  for c in 0 ..< m.nClasses:
+    let ent = m.stateEntry(0u16, uint16(c))
+    classes[c] = not ent.ok or ent.e.newState != 0u16 or
+      not morxNoop(sub.kind, ent.e) or not morxCanAdvance(sub.kind, ent.e)
+  if classes[ClassEndOfText] or classes[ClassOutOfBounds]:
+    return
+  if int(ClassDeletedGlyph) < classes.len and classes[ClassDeletedGlyph]:
+    sub.glyphs.addGlyph(DeletedGlyph)
+  sub.glyphs.addGlyphsWithClass(m.classes, classes)
+  sub.hasGlyphs = true
 
 proc eotSafe(m: MorxStateTable, kind: MorxSubKind,
     sub: MorxSubtable, state: uint16): bool =
@@ -1029,7 +1046,7 @@ proc driveTransition(kind: MorxSubKind, sub: MorxSubtable,
         break
       ligIdx += comp
       if (action and (LigActionStore or LigActionLast)) != 0u32:
-        if int(ligIdx) >= sub.ligLigatures.len:
+        if uint64(ligIdx) >= uint64(sub.ligLigatures.len):
           break
         let lig = uint32(sub.ligLigatures[int(ligIdx)])
         b.replaceGlyph(lig)

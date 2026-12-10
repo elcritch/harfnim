@@ -370,4 +370,3 @@ proc covers*(c: Coverage, gid: uint32): bool {.inline.} =
   c.coverageIndexRaw(gid) >= 0
 when uncheckedShaping:
   {.pop.}
-

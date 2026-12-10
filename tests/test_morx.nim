@@ -301,6 +301,58 @@ test "morx removes deleted glyphs":
   check b.info[0].glyphId == uint32('a')
   check b.info[1].glyphId == uint32('c')
 
+test "morx state entries require complete rows and entry records":
+  var machine = MorxStateTable(ok: true, nClasses: 1, nStates: 1,
+    rows: @[0u16], entrySize: 4, pool: @[0u8, 0, 0, 0])
+  check machine.stateEntry(0u16, 0u16).ok
+  machine.pool.setLen(3)
+  check not machine.stateEntry(0u16, 0u16).ok
+  machine.entrySize = 3
+  check not machine.stateEntry(0u16, 0u16).ok
+  machine.entrySize = 4
+  machine.rows.setLen(0)
+  check not machine.stateEntry(0u16, 0u16).ok
+
+proc insertionMorx(activeClass: int): seq[uint8] =
+  var body: seq[uint8]
+  for field in [5'u32, 20, 28, 38, 54]:
+    body.putU32(field)
+  # Format 8 class lookup maps glyph 10 to class 4. Glyph 11 is unmapped.
+  for field in [8'u16, 10, 1, 4]:
+    body.putU16(field)
+  for cls in 0 ..< 5:
+    body.putU16(uint16(cls == activeClass))
+  # The second entry inserts glyph 90 before advancing the cursor.
+  for field in [0'u16, 0, 0xFFFF, 0xFFFF, 0, 0x0820, 0, 0xFFFF, 90]:
+    body.putU16(field)
+  let subLength = uint32(body.len + 12)
+  for field in [0x00010000'u32, 1, 1, 16 + subLength, 0, 1,
+      subLength, 0x20000005, 1]:
+    result.putU32(field)
+  result.add(body)
+
+test "morx filtering preserves end-of-text and unmapped-glyph transitions":
+  let amap = AatMap(chainFlags: @[@[(flags: 1'u32, first: 0'u32, last: high(uint32))]])
+  for activeClass in [0, 1]:
+    let data = insertionMorx(activeClass)
+    let table = parseMorxTable(data, 0, data.len)
+    check table.ok
+    var buf = newBuffer()
+    buf.pushCodepoints([11'u32])
+    buf.setDirection(dirLeftToRight)
+    buf.applyMorx(table, amap, 100)
+    check buf.successful
+    let expected = if activeClass == 0: @[11'u32, 90] else: @[90'u32, 11]
+    var glyphs: seq[uint32]
+    for i in 0 ..< buf.len:
+      glyphs.add(buf.info[i].glyphId)
+    check glyphs == expected
+
+test "morx rejects a truncated chain":
+  let data = insertionMorx(0)
+  check not parseMorxTable(data, 0, data.len - 1).ok
+  check not parseMorxTable(data, 0, data.len + 1).ok
+
 proc buildMorxCtx(): seq[uint8] =
   # One contextual subtable: A DEL B fuses B into glyph 90 only when
   # the deleted glyph keeps class 2 through the machine.

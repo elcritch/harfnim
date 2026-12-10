@@ -111,8 +111,7 @@ type
     ## GDEF item variation store.
     locaCache*: LocaCache
     cmapFast: CmapFast
-    hmtxCount: int
-    ## Long metrics readable from hmtx: min(numHMetrics, hmtx length / 4).
+    cmapSymbol: bool
     cmapCache: array[256, uint64]
     ## Direct-mapped `mapUnicode` results: (codepoint + 1) shl 32 or gid;
     ## zero marks an empty slot.
@@ -164,13 +163,8 @@ const
 
 proc checkBounds(bytes: openArray[uint8], off, size: int) {.inline.} =
   # Raises FontError when the range leaves the buffer.
-  if off < 0 or size < 0 or off + size > bytes.len:
+  if off < 0 or off > bytes.len or size < 0 or size > bytes.len - off:
     raise newException(FontError, "font data out of bounds")
-
-proc u8at(bytes: openArray[uint8], off: int): uint8 {.inline.} =
-  # Reads one byte with bounds checking.
-  checkBounds(bytes, off, 1)
-  bytes[off]
 
 proc readU16*(bytes: openArray[uint8], off: int): uint16 {.inline.} =
   ## Reads a big endian uint16 with bounds checking.
@@ -252,16 +246,20 @@ proc tableData*(f: SfntFont, tag: uint32): tuple[ok: bool, offset, len: int] =
   else:
     (true, f.tables[i].offset, f.tables[i].length)
 
-proc parseCmapSelection(bytes: seq[uint8], cmapOff: int): tuple[
+proc parseCmapSelection(bytes: seq[uint8], cmapOff, cmapLen: int): tuple[
     subtable: int, isSymbol: bool] =
   # Picks the best cmap subtable by platform preference.
   let numTables = int(u16be(bytes, cmapOff + 2))
+  if numTables > (cmapLen - 4) div 8:
+    return (-1, false)
   type Rec = tuple[plat, enc: uint16, off: int]
   var recs: seq[Rec] = @[]
   for i in 0 ..< numTables:
     let base = cmapOff + 4 + i * 8
-    recs.add((u16be(bytes, base), u16be(bytes, base + 2),
-      cmapOff + int(u32be(bytes, base + 4))))
+    let relative = u32be(bytes, base + 4)
+    if uint64(relative) <= uint64(cmapLen - 2):
+      recs.add((u16be(bytes, base), u16be(bytes, base + 2),
+        cmapOff + int(relative)))
   const pref: array[6, tuple[p, e: uint16]] = [
     (3u16, 10u16), (0u16, 4u16), (3u16, 1u16), (0u16, 3u16), (0u16, 0u16),
     (3u16, 0u16),
@@ -272,22 +270,22 @@ proc parseCmapSelection(bytes: seq[uint8], cmapOff: int): tuple[
         return (r.off, p == 3u16 and e == 0u16)
   (-1, false)
 
-proc findCmap14Offset(bytes: seq[uint8], cmapOff: int): int =
+proc findCmap14Offset(bytes: seq[uint8], cmapOff, cmapLen: int): int =
   ## Absolute offset of the first format 14 (UVS) subtable, or -1.
   ## Malformed entries are skipped; never raises beyond the caller's
   ## bounds checking.
-  if cmapOff < 0 or cmapOff + 4 > bytes.len:
-    return -1
   let numTables = int(readU16(bytes, cmapOff + 2))
-  if cmapOff + 4 + numTables * 8 > bytes.len:
+  if numTables > (cmapLen - 4) div 8:
     return -1
   for i in 0 ..< numTables:
     let base = cmapOff + 4 + i * 8
-    let sub = cmapOff + int(readU32(bytes, base + 4))
-    if sub < 0 or sub + 2 > bytes.len:
-      continue
-    if readU16(bytes, sub) == 14u16:
-      return sub
+    let relative = readU32(bytes, base + 4)
+    if uint64(relative) <= uint64(cmapLen - 10):
+      let sub = cmapOff + int(relative)
+      if readU16(bytes, sub) == 14u16:
+        let length = readU32(bytes, sub + 2)
+        if length >= 10 and uint64(length) <= uint64(cmapLen - int(relative)):
+          return sub
   -1
 
 proc readU24At(bytes: seq[uint8], off: int): uint32 {.inline.} =
@@ -302,22 +300,23 @@ proc cmap14VariantUncached(bytes: seq[uint8], sub: int, base,
   ## Non-default mappings win; default ranges fall back to the nominal
   ## glyph. Malformed data yields none (contained, like other cmap
   ## lookups) rather than raising.
-  if sub < 0 or sub + 10 > bytes.len:
+  if sub < 0 or bytes.len - sub < 10:
     return none(uint32)
   if readU16(bytes, sub) != 14u16:
     return none(uint32)
-  let length = int(readU32(bytes, sub + 2))
-  if length < 10 or sub + length > bytes.len:
+  let length = readU32(bytes, sub + 2)
+  if length < 10 or uint64(length) > uint64(bytes.len - sub):
     return none(uint32)
-  let numRecords = int(readU32(bytes, sub + 6))
-  if numRecords < 0 or sub + 10 + numRecords * 11 > sub + length:
+  let endOffset = sub + int(length)
+  let recordCount = readU32(bytes, sub + 6)
+  if uint64(recordCount) > uint64((int(length) - 10) div 11):
     return none(uint32)
   # Records are sorted by selector; binary search them.
   var lo = 0
-  var hi = numRecords
+  var hi = int(recordCount)
   var found = -1
   while lo < hi:
-    let mid = (lo + hi) shr 1
+    let mid = lo + ((hi - lo) shr 1)
     let sel = readU24At(bytes, sub + 10 + mid * 11)
     if sel < selector:
       lo = mid + 1
@@ -329,46 +328,44 @@ proc cmap14VariantUncached(bytes: seq[uint8], sub: int, base,
   if found < 0:
     return none(uint32)
   let recOff = sub + 10 + found * 11
-  let defaultOff = int(readU32(bytes, recOff + 3))
-  let nonDefaultOff = int(readU32(bytes, recOff + 7))
-  if nonDefaultOff != 0:
-    let t = sub + nonDefaultOff
-    if t >= sub and t + 4 <= sub + length and t + 4 <= bytes.len:
-      let numMappings = int(readU32(bytes, t))
-      if numMappings >= 0 and t + 4 + numMappings * 5 <= sub + length and
-          t + 4 + numMappings * 5 <= bytes.len:
-        var l2 = 0
-        var h2 = numMappings
-        while l2 < h2:
-          let m2 = (l2 + h2) shr 1
-          let u = readU24At(bytes, t + 4 + m2 * 5)
-          if u < base:
-            l2 = m2 + 1
-          elif u > base:
-            h2 = m2
-          else:
-            let gid = readU16(bytes, t + 4 + m2 * 5 + 3)
-            if gid == 0u16 or uint32(gid) >= uint32(numGlyphs):
-              return none(uint32)
-            return some(uint32(gid))
-  if defaultOff != 0:
-    let t = sub + defaultOff
-    if t >= sub and t + 4 <= sub + length and t + 4 <= bytes.len:
-      let numRanges = int(readU32(bytes, t))
-      if numRanges >= 0 and t + 4 + numRanges * 4 <= sub + length and
-          t + 4 + numRanges * 4 <= bytes.len:
-        var l3 = 0
-        var h3 = numRanges
-        while l3 < h3:
-          let m3 = (l3 + h3) shr 1
-          let s = readU24At(bytes, t + 4 + m3 * 4)
-          let e = s + uint32(bytes[t + 4 + m3 * 4 + 3])
-          if base < s:
-            h3 = m3
-          elif base > e:
-            l3 = m3 + 1
-          else:
-            return nominal
+  let defaultOff = readU32(bytes, recOff + 3)
+  let nonDefaultOff = readU32(bytes, recOff + 7)
+  if nonDefaultOff > 0 and nonDefaultOff <= length - 4:
+    let t = sub + int(nonDefaultOff)
+    let numMappings = readU32(bytes, t)
+    if uint64(numMappings) <= uint64((endOffset - t - 4) div 5):
+      var first = 0
+      var past = int(numMappings)
+      while first < past:
+        let mid = first + ((past - first) shr 1)
+        let entry = t + 4 + mid * 5
+        let u = readU24At(bytes, entry)
+        if u < base:
+          first = mid + 1
+        elif u > base:
+          past = mid
+        else:
+          let gid = readU16(bytes, entry + 3)
+          if gid == 0u16 or gid >= numGlyphs:
+            return none(uint32)
+          return some(uint32(gid))
+  if defaultOff > 0 and defaultOff <= length - 4:
+    let t = sub + int(defaultOff)
+    let numRanges = readU32(bytes, t)
+    if uint64(numRanges) <= uint64((endOffset - t - 4) div 4):
+      var first = 0
+      var past = int(numRanges)
+      while first < past:
+        let mid = first + ((past - first) shr 1)
+        let entry = t + 4 + mid * 4
+        let s = readU24At(bytes, entry)
+        let e = s + uint32(bytes[entry + 3])
+        if base < s:
+          past = mid
+        elif base > e:
+          first = mid + 1
+        else:
+          return nominal
   none(uint32)
 
 proc parseNameRecords(bytes: seq[uint8], tableOff, tableLen: int): seq[
@@ -552,46 +549,59 @@ proc applyAvarMap*(segments: seq[AvarSegment], v: float32): float32 =
       return t0 + t * (t1 - t0)
   segments[^1].toV
 
-proc prepareCmapFast(bytes: openArray[uint8], off: int): CmapFast =
-  # Validates the selected subtable; offset -1 when it cannot be used.
-  result.offset = -1
-  if off < 0 or off + 4 > bytes.len:
+proc prepareCmapFast(bytes: openArray[uint8], off, tableEnd: int): CmapFast =
+  # A negative limit indicates an unusable subtable at this offset.
+  result.offset = off
+  result.limit = -1
+  if off < 0 or tableEnd - off < 4:
     return
   let format = readU16(bytes, off)
+  let length =
+    case format
+    of 0u16, 4u16, 6u16:
+      uint32(readU16(bytes, off + 2))
+    of 10u16, 12u16, 13u16:
+      if tableEnd - off < 8:
+        return
+      readU32(bytes, off + 4)
+    else:
+      return
+  if uint64(length) > uint64(tableEnd - off):
+    return
+  let size = int(length)
+  let limit = off + size
   case format
   of 0u16:
-    if off + 262 <= bytes.len:
-      result = CmapFast(offset: off, format: format, limit: off + 262)
+    if size >= 262:
+      result = CmapFast(offset: off, format: format, limit: limit)
   of 4u16:
-    if off + 8 > bytes.len:
+    if size < 16:
       return
     let segCount = int(readU16(bytes, off + 6)) div 2
-    if segCount > 0 and off + 16 + segCount * 8 <= bytes.len:
-      result = CmapFast(offset: off, format: format, count: segCount,
-        limit: off + 16 + segCount * 8)
+    if segCount > 0 and segCount <= (size - 16) div 8:
+      result = CmapFast(offset: off, format: format, count: segCount, limit: limit)
   of 6u16:
-    if off + 12 > bytes.len:
+    if size < 10:
       return
-    let first = uint32(readU16(bytes, off + 8))
-    let count = int(readU16(bytes, off + 10))
-    if off + 12 + count * 2 <= bytes.len:
+    let first = uint32(readU16(bytes, off + 6))
+    let count = int(readU16(bytes, off + 8))
+    if count <= (size - 10) div 2:
       result = CmapFast(offset: off, format: format, count: count, first: first,
-        limit: off + 12 + count * 2)
+        limit: limit)
   of 10u16:
-    if off + 16 > bytes.len:
+    if size < 20:
       return
-    let first = readU32(bytes, off + 8)
-    let count = int(readU32(bytes, off + 12))
-    if off + 16 + count * 2 <= bytes.len:
-      result = CmapFast(offset: off, format: format, count: count, first: first,
-        limit: off + 16 + count * 2)
+    let first = readU32(bytes, off + 12)
+    let count = readU32(bytes, off + 16)
+    if uint64(count) <= uint64((size - 20) div 2):
+      result = CmapFast(offset: off, format: format, count: int(count), first: first,
+        limit: limit)
   of 12u16, 13u16:
-    if off + 16 > bytes.len:
+    if size < 16:
       return
-    let count = int(readU32(bytes, off + 12))
-    if off + 16 + count * 12 <= bytes.len:
-      result = CmapFast(offset: off, format: format, count: count,
-        limit: off + 16 + count * 12)
+    let count = readU32(bytes, off + 12)
+    if uint64(count) <= uint64((size - 16) div 12):
+      result = CmapFast(offset: off, format: format, count: int(count), limit: limit)
   else:
     discard
 
@@ -638,21 +648,22 @@ proc cmapFastLookup(bytes: openArray[uint8], cm: CmapFast, cp: uint32): uint32 =
     let rangeOff = int(be16(bytes, rangeBase + seg * 2))
     if rangeOff == 0:
       return (cp + delta) and 0xFFFFu32
-    let p = rangeBase + seg * 2 + rangeOff + int(cp - start) * 2
-    if p + 2 > bytes.len:
+    let p = rangeBase + seg * 2
+    let relative = rangeOff + int(cp - start) * 2
+    if relative > cm.limit - p - 2:
       return 0u32
-    let raw = uint32(be16(bytes, p))
+    let raw = uint32(be16(bytes, p + relative))
     if raw == 0u32: 0u32 else: (raw + delta) and 0xFFFFu32
   of 6u16, 10u16:
     if cp < cm.first or cp - cm.first >= uint32(cm.count):
       return 0u32
-    let base = off + (if cm.format == 6u16: 12 else: 16)
+    let base = off + (if cm.format == 6u16: 10 else: 20)
     uint32(be16(bytes, base + int(cp - cm.first) * 2))
   of 12u16, 13u16:
     var lo = 0
     var hi = cm.count
     while lo < hi:
-      let mid = (lo + hi) shr 1
+      let mid = lo + ((hi - lo) shr 1)
       let base = off + 16 + mid * 12
       if cp < be32(bytes, base):
         hi = mid
@@ -674,25 +685,29 @@ proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
   let magic = u32be(bytes, 0)
   var fontOff = 0
   if magic == 0x74746366u32:
-    let numFonts = int(u32be(bytes, 8))
-    if faceIndex < 0 or faceIndex >= numFonts:
+    let numFonts = u32be(bytes, 8)
+    if faceIndex < 0 or uint64(faceIndex) >= uint64(numFonts) or
+        faceIndex >= (bytes.len - 12) div 4:
       raise newException(FontError, "face index out of range")
-    fontOff = int(u32be(bytes, 12 + faceIndex * 4))
+    let offset = u32be(bytes, 12 + faceIndex * 4)
+    if uint64(offset) > uint64(bytes.len - 12):
+      raise newException(FontError, "font offset out of bounds")
+    fontOff = int(offset)
   elif magic notin [0x00010000u32, 0x4F54544Fu32, 0x74727565u32, 0x74797031u32]:
     raise newException(FontError, "not a TrueType/OpenType font")
   let numTables = int(u16be(bytes, fontOff + 4))
-  if bytes.len < fontOff + 12 + numTables * 16:
+  if numTables > (bytes.len - fontOff - 12) div 16:
     raise newException(FontError, "font too small for table directory")
   var tables: seq[TableEntry] = @[]
   for i in 0 ..< numTables:
     let base = fontOff + 12 + i * 16
     let tag = u32be(bytes, base)
     # Table offsets are from the start of the file, even inside a TTC.
-    let off = int(u32be(bytes, base + 8))
-    let len = int(u32be(bytes, base + 12))
-    if off < 0 or len < 0 or off + len > bytes.len:
+    let off = u32be(bytes, base + 8)
+    let len = u32be(bytes, base + 12)
+    if uint64(off) + uint64(len) > uint64(bytes.len):
       raise newException(FontError, "table out of bounds")
-    tables.add(TableEntry(tag: tag, offset: off, length: len))
+    tables.add(TableEntry(tag: tag, offset: int(off), length: int(len)))
   new(result)
   result.tables = tables
   result.locaCache = LocaCache()
@@ -714,18 +729,18 @@ proc parseFontData(bytes: sink seq[uint8], faceIndex: int): SfntFont =
   if hmtx.ok:
     result.hmtxOffset = hmtx.offset
     result.hmtxLen = hmtx.len
-    result.hmtxCount = min(int(result.numHMetrics), hmtx.len div 4)
   let vhea = result.tableData(TagVhea)
   if vhea.ok and vhea.len >= 36:
     result.hasVMetrics = true
     result.numVMetrics = u16be(bytes, vhea.offset + 34)
   let cmap = result.tableData(TagCmap)
   if cmap.ok and cmap.len >= 4:
-    let (sub, sym) = parseCmapSelection(bytes, cmap.offset)
+    let (sub, sym) = parseCmapSelection(bytes, cmap.offset, cmap.len)
     result.cmapOffset = sub
     result.isSymbol = sym
-    result.cmapFast = prepareCmapFast(bytes, sub)
-    result.cmap14Offset = findCmap14Offset(bytes, cmap.offset)
+    result.cmapSymbol = sym
+    result.cmapFast = prepareCmapFast(bytes, sub, cmap.offset + cmap.len)
+    result.cmap14Offset = findCmap14Offset(bytes, cmap.offset, cmap.len)
   else:
     result.cmap14Offset = -1
   let name = result.tableData(TagName)
@@ -813,109 +828,18 @@ proc parseFontString*(data: string, faceIndex: int = 0): SfntFont =
   ## Parses a font from a string, selecting a collection face by index.
   parseFontData(copyBytes(data.toOpenArrayByte(0, data.high)), faceIndex)
 
-proc cmapFormat4Map(bytes: seq[uint8], off: int, cp: uint32): Option[uint32] =
-  # Maps through a format 4 segment subtable.
-  if cp > 0xFFFFu32:
-    return none(uint32)
-  let c = uint16(cp)
-  let segCount = int(u16be(bytes, off + 6)) div 2
-  if segCount <= 0 or bytes.len < off + 16 + segCount * 8:
-    raise newException(FontError, "short cmap format 4")
-  let endBase = off + 14
-  var seg = -1
-  for i in 0 ..< segCount:
-    if c <= u16be(bytes, endBase + i * 2):
-      seg = i
-      break
-  if seg < 0:
-    return none(uint32)
-  let startBase = endBase + segCount * 2 + 2
-  let start = u16be(bytes, startBase + seg * 2)
-  if c < start:
-    return none(uint32)
-  let delta = i16be(bytes, startBase + segCount * 2 + seg * 2)
-  let rangeBase = startBase + segCount * 4
-  let rangeOff = u16be(bytes, rangeBase + seg * 2)
-  var gid: uint32
-  if rangeOff == 0u16:
-    gid = (uint32(c) + uint32(int32(delta))) and 0xFFFFu32
-  else:
-    let p = rangeBase + seg * 2 + int(rangeOff) + int(c - start) * 2
-    let raw = u16be(bytes, p)
-    if raw == 0u16:
-      return none(uint32)
-    gid = (uint32(raw) + uint32(int32(delta))) and 0xFFFFu32
-  if gid == 0u32:
-    none(uint32)
-  else:
-    some(gid)
-
-proc cmapFormat12Map(bytes: seq[uint8], off: int, cp: uint32): Option[uint32] =
-  # Maps through a format 12 or 13 group subtable.
-  let numGroups = int(u32be(bytes, off + 12))
-  if bytes.len < off + 16 + numGroups * 12:
-    raise newException(FontError, "short cmap format 12/13")
-  let is12 = u16be(bytes, off) == 12u16
-  var lo = 0
-  var hi = numGroups
-  while lo < hi:
-    let mid = (lo + hi) shr 1
-    let base = off + 16 + mid * 12
-    let first = u32be(bytes, base)
-    let last = u32be(bytes, base + 4)
-    if cp < first:
-      hi = mid
-    elif cp > last:
-      lo = mid + 1
-    else:
-      let glyph = u32be(bytes, base + 8)
-      if is12:
-        let gid = glyph + (cp - first)
-        return if gid == 0u32: none(uint32) else: some(gid)
-      else:
-        return if glyph == 0u32: none(uint32) else: some(glyph)
-  none(uint32)
-
 proc cmapMapUncached(f: SfntFont, cp: uint32): Option[uint32] =
-  # Maps through the selected subtable without caching.
-  if f.cmapOffset < 0:
-    return none(uint32)
-  if f.cmapFast.offset == f.cmapOffset and f.cmapFast.limit <= f.bytes.len:
-    let gid = cmapFastLookup(f.bytes, f.cmapFast, cp)
-    return if gid == 0u32: none(uint32) else: some(gid)
-  let bytes = f.bytes
+  # A caller-selected offset still goes through the same bounds validation.
   let off = f.cmapOffset
-  let format = u16be(bytes, off)
-  case format
-  of 0u16:
-    if cp > 0xFFu32 or bytes.len < off + 262:
-      return none(uint32)
-    let gid = uint32(u8at(bytes, off + 6 + int(cp)))
-    if gid == 0u32: none(uint32) else: some(gid)
-  of 4u16:
-    cmapFormat4Map(bytes, off, cp)
-  of 6u16:
-    let first = uint32(u16be(bytes, off + 8))
-    let count = int(u16be(bytes, off + 10))
-    if cp < first or cp - first >= uint32(count):
-      return none(uint32)
-    if bytes.len < off + 12 + count * 2:
-      raise newException(FontError, "short cmap format 6")
-    let gid = uint32(u16be(bytes, off + 12 + int(cp - first) * 2))
-    if gid == 0u32: none(uint32) else: some(gid)
-  of 10u16:
-    let first = u32be(bytes, off + 8)
-    let count = int(u32be(bytes, off + 12))
-    if cp < first or cp - first >= uint32(count):
-      return none(uint32)
-    if bytes.len < off + 16 + count * 2:
-      raise newException(FontError, "short cmap format 10")
-    let gid = uint32(u16be(bytes, off + 16 + int(cp - first) * 2))
-    if gid == 0u32: none(uint32) else: some(gid)
-  of 12u16, 13u16:
-    cmapFormat12Map(bytes, off, cp)
-  else:
-    none(uint32)
+  if off < 0:
+    return none(uint32)
+  let cmap =
+    if f.cmapFast.offset == off and f.cmapFast.limit != 0: f.cmapFast
+    else: prepareCmapFast(f.bytes, off, f.bytes.len)
+  if cmap.limit <= off or cmap.limit > f.bytes.len:
+    return none(uint32)
+  let gid = cmapFastLookup(f.bytes, cmap, cp)
+  if gid == 0u32: none(uint32) else: some(gid)
 
 proc mapUnicodeUncached(f: SfntFont, cp: uint32): Option[GlyphId]
 
@@ -925,7 +849,11 @@ when uncheckedShaping:
   {.push checks: off.}
 proc mapUnicode*(f: SfntFont, cp: uint32): Option[GlyphId] =
   ## Maps a codepoint, with symbol font fallback.
-  if cp >= 0xFFFFFFFFu32:
+  if f.cmapOffset < 0:
+    return none(GlyphId)
+  if cp == high(uint32) or f.cmapFast.offset != f.cmapOffset or
+      f.cmapFast.limit <= f.cmapOffset or f.cmapFast.limit > f.bytes.len or
+      f.cmapSymbol != f.isSymbol:
     return mapUnicodeUncached(f, cp)
   let slot = int(cp and 255u32)
   let entry = f.cmapCache[slot]
@@ -986,44 +914,29 @@ proc fontName*(f: SfntFont, nameID: uint16, platformID = 3u16,
       return some(decodeNameBytes(e))
   none(string)
 
-when uncheckedShaping:
-  {.push checks: off.}
-proc hAdvanceRaw(f: SfntFont, gid: uint32): tuple[adv: uint16, lsb: int16] =
-  # Reads raw horizontal metrics with metric count fallback. Missing or
-  # short tables yield zero metrics instead of raising while shaping.
-  let off = f.hmtxOffset
-  let n = min(int(f.numHMetrics), f.hmtxLen div 4)
-  if n <= 0 or off < 0 or off + f.hmtxLen > f.bytes.len:
-    return (0u16, 0i16)
-  let g = int(gid)
-  if g < n:
-    let base = off + g * 4
-    (readU16Fast(f.bytes, base), cast[int16](readU16Fast(f.bytes, base + 2)))
-  else:
-    let adv = readU16Fast(f.bytes, off + (n - 1) * 4)
-    let lsbOff = off + n * 4 + (g - n) * 2
-    let lsb =
-      if lsbOff + 2 <= off + f.hmtxLen: cast[int16](readU16Fast(f.bytes, lsbOff))
-      else: 0i16
-    (adv, lsb)
-when uncheckedShaping:
-  {.pop.}
-
-{.push boundChecks: off.}
 proc hAdvance*(f: SfntFont, gid: uint32): int32 {.inline.} =
   ## Returns the horizontal advance in font units. Glyphs past the long
   ## metrics reuse the last advance; missing metrics yield zero.
-  let n = f.hmtxCount
   let off = f.hmtxOffset
-  if n <= 0 or off < 0 or off + n * 4 > f.bytes.len:
+  let n = min(int(f.numHMetrics), f.hmtxLen div 4)
+  if n <= 0 or off < 0 or off > f.bytes.len or n * 4 > f.bytes.len - off:
     return 0i32
-  let base = off + min(int(gid), n - 1) * 4
-  int32((uint16(f.bytes[base]) shl 8) or uint16(f.bytes[base + 1]))
-{.pop.}
+  let base = off + int(min(gid, uint32(n - 1))) * 4
+  int32(readU16Fast(f.bytes, base))
 
 proc hSideBearing*(f: SfntFont, gid: uint32): int32 {.inline.} =
   ## Returns the horizontal side bearing in font units.
-  int32(hAdvanceRaw(f, gid).lsb)
+  let off = f.hmtxOffset
+  let len = f.hmtxLen
+  let n = min(int(f.numHMetrics), len div 4)
+  if n <= 0 or off < 0 or off > f.bytes.len or len > f.bytes.len - off:
+    return 0i32
+  if gid < uint32(n):
+    return int32(cast[int16](readU16Fast(f.bytes, off + int(gid) * 4 + 2)))
+  let trailing = gid - uint32(n)
+  if uint64(trailing) >= uint64((len - n * 4) div 2):
+    return 0i32
+  int32(cast[int16](readU16Fast(f.bytes, off + n * 4 + int(trailing) * 2)))
 
 proc hAdvanceDelta*(f: SfntFont, gid: uint32,
     coords: seq[float32]): int32 =
